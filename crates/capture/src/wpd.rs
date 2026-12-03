@@ -15,7 +15,8 @@ use windows::Win32::Devices::PortableDevices::{
     WPD_COMMAND_MTP_EXT_GET_SUPPORTED_VENDOR_OPCODES,
     WPD_COMMAND_MTP_EXT_GET_VENDOR_EXTENSION_DESCRIPTION, WPD_COMMAND_MTP_EXT_READ_DATA,
     WPD_COMMAND_MTP_EXT_WRITE_DATA, WPD_PROPERTY_COMMON_COMMAND_CATEGORY,
-    WPD_PROPERTY_COMMON_COMMAND_ID, WPD_PROPERTY_MTP_EXT_OPERATION_CODE,
+    WPD_PROPERTY_COMMON_COMMAND_ID, WPD_PROPERTY_COMMON_HRESULT,
+    WPD_PROPERTY_MTP_EXT_OPERATION_CODE,
     WPD_PROPERTY_MTP_EXT_OPERATION_PARAMS, WPD_PROPERTY_MTP_EXT_OPTIMAL_TRANSFER_BUFFER_SIZE,
     WPD_PROPERTY_MTP_EXT_RESPONSE_CODE, WPD_PROPERTY_MTP_EXT_TRANSFER_CONTEXT,
     WPD_PROPERTY_MTP_EXT_TRANSFER_DATA, WPD_PROPERTY_MTP_EXT_TRANSFER_NUM_BYTES_READ,
@@ -29,13 +30,14 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows::Win32::System::Variant::VT_UI4;
 use windows::core::{GUID, PCWSTR, PWSTR};
 
 const CLSID_PORTABLE_DEVICE: GUID = GUID::from_u128(0x728a21c5_3d9e_48d7_9810_864848f0f404);
+const CLSID_PORTABLE_DEVICE_FTM: GUID = GUID::from_u128(0xf7c0039a_4762_488a_b4b3_760ef9a1ba9b);
 const CLSID_PORTABLE_DEVICE_MANAGER: GUID = GUID::from_u128(0x0af10cec_2ecd_4b92_9581_34f6ae0637f3);
 const CLSID_PORTABLE_DEVICE_VALUES: GUID = GUID::from_u128(0x0c15d503_d017_47ce_9016_7b3f978721cc);
 const CLSID_PORTABLE_DEVICE_PROPCOLL: GUID = GUID::from_u128(0x08a99e2f_6d6d_4b80_af5a_baf2bcbe4cb9);
@@ -45,6 +47,7 @@ const EOS_SET_REMOTE_MODE: u32 = 0x9114;
 const EOS_SET_EVENT_MODE: u32 = 0x9115;
 const EOS_KEEP_DEVICE_ON: u32 = 0x911D;
 const EOS_SET_PROP_VALUE_EX: u32 = 0x9110;
+const EOS_REQUEST_PROP_VALUE: u32 = 0x9127;
 const EOS_INITIATE_VIEWFINDER: u32 = 0x9151;
 const EOS_TERMINATE_VIEWFINDER: u32 = 0x9152;
 const EOS_GET_VIEWFINDER_DATA: u32 = 0x9153;
@@ -63,7 +66,7 @@ struct Com;
 
 impl Com {
     fn init() -> Result<Self, String> {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if hr.is_err() && hr != windows::Win32::Foundation::RPC_E_CHANGED_MODE {
             return Err(format!("CoInitializeEx failed: {hr:?}"));
         }
@@ -94,6 +97,7 @@ pub fn list_devices() -> Result<Vec<WpdDevice>, String> {
         unsafe { CoCreateInstance(&CLSID_PORTABLE_DEVICE_MANAGER, None, CLSCTX_INPROC_SERVER) }
             .map_err(|error| format!("PortableDeviceManager: {error}"))?;
 
+    let _ = unsafe { manager.RefreshDeviceList() };
     let mut ids: *mut PWSTR = std::ptr::null_mut();
     let mut count = 0u32;
     unsafe { manager.GetDevices(&mut ids as *mut _ as *mut PWSTR, &mut count) }
@@ -250,6 +254,35 @@ pub fn probe_vendor_ops(device: &WpdDevice) -> Result<Vec<String>, String> {
     Ok(log)
 }
 
+fn dump_values(values: &IPortableDeviceValues, reason: &str) {
+    let count = 0u32;
+    if unsafe { values.GetCount(&count) }.is_err() {
+        eprintln!("[wpd] response code missing ({reason}); values unreadable");
+        return;
+    }
+    eprintln!("[wpd] response code missing ({reason}); {count} values:");
+    for index in 0..count {
+        let mut key = PROPERTYKEY::default();
+        let mut value = PROPVARIANT::default();
+        if unsafe { values.GetAt(index, &mut key, &mut value) }.is_err() {
+            continue;
+        }
+        let vt = unsafe { value.Anonymous.Anonymous.vt };
+        let scode = unsafe { value.Anonymous.Anonymous.Anonymous.scode };
+        let number =
+            unsafe { values.GetUnsignedIntegerValue(&key) }.unwrap_or_default();
+        let large = unsafe { values.GetUnsignedLargeIntegerValue(&key) }.unwrap_or_default();
+        let mut text = String::new();
+        if let Ok(string) = unsafe { values.GetStringValue(&key) } {
+            text = pwstr_take(string);
+        }
+        eprintln!(
+            "[wpd]   pid={} vt={vt:?} scode={scode:#010X} u32={number} u64={large} str={text:?}",
+            key.pid
+        );
+    }
+}
+
 fn new_values() -> Result<IPortableDeviceValues, String> {
     unsafe { CoCreateInstance(&CLSID_PORTABLE_DEVICE_VALUES, None, CLSCTX_INPROC_SERVER) }
         .map_err(|error| format!("PortableDeviceValues: {error}"))
@@ -312,8 +345,8 @@ impl Session {
                 .map_err(|error| format!("client version: {error}"))?;
         }
         let api: IPortableDevice =
-            unsafe { CoCreateInstance(&CLSID_PORTABLE_DEVICE, None, CLSCTX_INPROC_SERVER) }
-                .map_err(|error| format!("PortableDevice: {error}"))?;
+            unsafe { CoCreateInstance(&CLSID_PORTABLE_DEVICE_FTM, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|error| format!("PortableDeviceFTM: {error}"))?;
         let device_id = wide(&device.id);
         unsafe { api.Open(PCWSTR(device_id.as_ptr()), &info) }
             .map_err(|error| format!("Open({}): {error}", device.friendly_name))?;
@@ -388,8 +421,72 @@ impl Session {
     }
 
     fn response_code(values: &IPortableDeviceValues) -> u32 {
-        unsafe { values.GetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_RESPONSE_CODE) }
-            .unwrap_or(0xFFFF_FFFF)
+        match unsafe { values.GetUnsignedIntegerValue(&WPD_PROPERTY_MTP_EXT_RESPONSE_CODE) } {
+            Ok(code) => code,
+            Err(error) => {
+                dump_values(values, &error.to_string());
+                0xFFFF_FFFF
+            }
+        }
+    }
+
+    /// The MTP driver reports a successful data-phase command as VT_ERROR
+    /// S_OK instead of a PTP response code, so accept either representation.
+    fn transfer_status(values: &IPortableDeviceValues) -> Result<u32, String> {
+        let count = 0u32;
+        if unsafe { values.GetCount(&count) }.is_err() {
+            return Ok(0xFFFF_FFFF);
+        }
+        for index in 0..count {
+            let mut key = PROPERTYKEY::default();
+            let mut raw = PROPVARIANT::default();
+            if unsafe { values.GetAt(index, &mut key, &mut raw) }.is_err() {
+                continue;
+            }
+            let is_mtp = key.fmtid == WPD_PROPERTY_MTP_EXT_RESPONSE_CODE.fmtid
+                && key.pid == WPD_PROPERTY_MTP_EXT_RESPONSE_CODE.pid;
+            let is_common = key.fmtid == WPD_PROPERTY_COMMON_HRESULT.fmtid
+                && key.pid == WPD_PROPERTY_COMMON_HRESULT.pid;
+            if !is_mtp && !is_common {
+                continue;
+            }
+            let vt = unsafe { raw.Anonymous.Anonymous.vt };
+            let code = unsafe { raw.Anonymous.Anonymous.Anonymous.scode };
+            match vt.0 {
+                19 => return Ok(code as u32),
+                10 => {
+                    return if code == 0 {
+                        Ok(PTP_RC_OK)
+                    } else {
+                        Err(format!("PTP status {code:#010X}"))
+                    };
+                }
+                _ => {}
+            }
+        }
+        dump_values(values, "no numeric response");
+        Ok(0xFFFF_FFFF)
+    }
+
+    fn retry_busy<F>(&self, mut call: F) -> Result<u32, String>
+    where
+        F: FnMut() -> Result<u32, String>,
+    {
+        let mut last = String::new();
+        for attempt in 0..6 {
+            match call() {
+                Ok(code) => return Ok(code),
+                Err(error) => {
+                    let busy = error.contains("800700AA") || error.contains("800705B4");
+                    last = error;
+                    if !busy || attempt == 5 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+        Err(last)
     }
 
     /// Executes a vendor opcode with no data phase; returns the PTP response.
@@ -405,7 +502,7 @@ impl Session {
         let command = self.command(&WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITH_DATA_TO_READ)?;
         self.set_operation(&command, opcode, params)?;
         let result = self.send(&command)?;
-        let response = Self::response_code(&result);
+        let response = Self::transfer_status(&result)?;
         if response != PTP_RC_OK {
             return Ok((response, Vec::new()));
         }
@@ -424,6 +521,7 @@ impl Session {
         loop {
             let command = self.command(&WPD_COMMAND_MTP_EXT_READ_DATA)?;
             let wide_context = wide(&context);
+            let buffer = vec![0u8; chunk as usize];
             unsafe {
                 command
                     .SetStringValue(
@@ -437,20 +535,28 @@ impl Session {
                         chunk,
                     )
                     .map_err(|error| format!("read size: {error}"))?;
+                command
+                    .SetBufferValue(
+                        &WPD_PROPERTY_MTP_EXT_TRANSFER_DATA,
+                        buffer.as_slice(),
+                    )
+                    .map_err(|error| format!("read buffer: {error}"))?;
             }
             let part = self.send(&command)?;
             let mut buffer: *mut u8 = std::ptr::null_mut();
             let mut length = 0u32;
-            if unsafe {
+            let buffer_result = unsafe {
                 part.GetBufferValue(
                     &WPD_PROPERTY_MTP_EXT_TRANSFER_DATA,
                     &mut buffer,
                     &mut length,
                 )
+            };
+            if buffer_result.is_err() {
+                eprintln!("[wpd] read failed: {buffer_result:?}");
+                dump_values(&part, "read");
             }
-            .is_ok()
-                && !buffer.is_null()
-            {
+            if buffer_result.is_ok() && !buffer.is_null() {
                 if length > 0 {
                     data.extend_from_slice(unsafe {
                         std::slice::from_raw_parts(buffer, length as usize)
@@ -477,8 +583,16 @@ impl Session {
     pub fn write(&self, opcode: u32, params: &[u32], payload: &[u8]) -> Result<u32, String> {
         let command = self.command(&WPD_COMMAND_MTP_EXT_EXECUTE_COMMAND_WITH_DATA_TO_WRITE)?;
         self.set_operation(&command, opcode, params)?;
+        unsafe {
+            command
+                .SetUnsignedLargeIntegerValue(
+                    &WPD_PROPERTY_MTP_EXT_TRANSFER_TOTAL_DATA_SIZE,
+                    payload.len() as u64,
+                )
+                .map_err(|error| format!("transfer size: {error}"))?;
+        }
         let result = self.send(&command)?;
-        let response = Self::response_code(&result);
+        let response = Self::transfer_status(&result)?;
         if response != PTP_RC_OK {
             return Ok(response);
         }
@@ -540,6 +654,10 @@ impl Session {
         self.set_eos_property(property, &value.to_le_bytes())
     }
 
+    pub fn read_eos_property(&self, property: u32) -> Result<(u32, Vec<u8>), String> {
+        self.read(EOS_REQUEST_PROP_VALUE, &[property])
+    }
+
     /// Switches the body into remote mode and starts Canon live view.
     pub fn start_live_view(&self) -> Result<Vec<String>, String> {
         let mut log = Vec::new();
@@ -550,10 +668,20 @@ impl Session {
         record("remote mode", self.execute(EOS_SET_REMOTE_MODE, &[1]));
         record("event mode", self.execute(EOS_SET_EVENT_MODE, &[1]));
         record("keep device on", self.execute(EOS_KEEP_DEVICE_ON, &[]));
-        record("evf mode", self.set_eos_u16(EOS_EVF_MODE, 1));
-        record("evf output PC", self.set_eos_u32(EOS_EVF_OUTPUT_DEVICE, 2));
-        record("initiate viewfinder", self.execute(EOS_INITIATE_VIEWFINDER, &[]));
+        record(
+            "evf mode",
+            self.retry_busy(|| self.set_eos_u16(EOS_EVF_MODE, 1)),
+        );
+        record(
+            "evf output PC",
+            self.retry_busy(|| self.set_eos_u32(EOS_EVF_OUTPUT_DEVICE, 2)),
+        );
+        record(
+            "initiate viewfinder",
+            self.retry_busy(|| self.execute(EOS_INITIATE_VIEWFINDER, &[])),
+        );
         drop(record);
+        std::thread::sleep(std::time::Duration::from_millis(1200));
         Ok(log)
     }
 
@@ -592,5 +720,130 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop_live_view();
+    }
+}
+
+const WPD_EOS_INTERFACE: &str = "{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+
+fn direct_device(instance: &str) -> WpdDevice {
+    WpdDevice {
+        id: format!(
+            "\\\\?\\usb#vid_04a9&pid_32b4#{}#{}",
+            instance.to_ascii_lowercase(),
+            WPD_EOS_INTERFACE
+        ),
+        friendly_name: "Canon EOS 1300D".to_owned(),
+        manufacturer: "Canon".to_owned(),
+        description: "EOS 1300D".to_owned(),
+    }
+}
+
+/// The Windows WPD enumerator is unreliable on this body, so fall back to
+/// the PnP instance under the USB registry key when devices are listed empty.
+fn registry_instances() -> Vec<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW,
+    };
+    let path = wide(r"SYSTEM\CurrentControlSet\Enum\USB\VID_04A9&PID_32B4");
+    let mut key = HKEY::default();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(path.as_ptr()),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if opened.is_err() {
+        return Vec::new();
+    }
+    let mut instances = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 256];
+        let mut length = name.len() as u32;
+        let status = unsafe {
+            RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut length,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if status.is_err() {
+            break;
+        }
+        instances.push(String::from_utf16_lossy(&name[..length as usize]));
+        index += 1;
+    }
+    unsafe {
+        let _ = RegCloseKey(key);
+    }
+    instances
+}
+
+pub fn find_eos_device() -> Option<WpdDevice> {
+    if let Ok(devices) = list_devices() {
+        for device in devices {
+            let id = device.id.to_ascii_lowercase();
+            if id.contains("vid_04a9") && id.contains("pid_32b4") {
+                return Some(device);
+            }
+        }
+    }
+    registry_instances().first().map(|instance| direct_device(instance))
+}
+
+/// An EOS body streaming Canon live view over the WPD vendor channel.
+pub struct LiveView {
+    session: Session,
+}
+
+impl LiveView {
+    pub fn open() -> Result<Self, String> {
+        let mut candidates = Vec::new();
+        if let Ok(devices) = list_devices() {
+            candidates.extend(devices.into_iter().filter(|device| {
+                let id = device.id.to_ascii_lowercase();
+                id.contains("vid_04a9") && id.contains("pid_32b4")
+            }));
+        }
+        for instance in registry_instances() {
+            candidates.push(direct_device(&instance));
+        }
+        if candidates.is_empty() {
+            return Err("EOS not present on USB".to_owned());
+        }
+
+        let mut errors = Vec::new();
+        for device in candidates {
+            match Session::open(&device) {
+                Ok(session) => match session.start_live_view() {
+                    Ok(log) => {
+                        eprintln!("[wpd] live view ready: {}", log.join(", "));
+                        return Ok(Self { session });
+                    }
+                    Err(error) => errors.push(format!("{}: {error}", device.id)),
+                },
+                Err(error) => errors.push(format!("{}: {error}", device.id)),
+            }
+        }
+        Err(errors.join("; "))
+    }
+
+    /// Returns the newest JPEG frame, or `None` when the body has not
+    /// produced a new one yet.
+    pub fn frame(&self) -> Result<Option<Vec<u8>>, String> {
+        let (code, jpeg) = self.session.grab_jpeg()?;
+        if code == PTP_RC_OK {
+            Ok(jpeg)
+        } else {
+            Err(format!("viewfinder response 0x{code:04X}"))
+        }
     }
 }

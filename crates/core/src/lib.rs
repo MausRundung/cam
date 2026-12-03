@@ -51,7 +51,7 @@ impl Default for PipelineConfig {
             spatial_strength: 0.45,
             sharpen: 0.18,
             upscale: UpscaleMode::Lanczos3,
-            output_width: 1920,
+            output_width: 1280,
             test_noise: 0.10,
         }
     }

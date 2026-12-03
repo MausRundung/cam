@@ -3,8 +3,11 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use camcam_capture::LiveView;
 use camcam_core::{Frame, PipelineConfig, UpscaleMode};
-use camcam_pipeline::{Processor, test_pattern};
+use camcam_pipeline::Processor;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Rect, Sense,
     Stroke, StrokeKind, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
@@ -49,11 +52,32 @@ enum WorkerCmd {
     Active(bool),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum FeedState {
+    Idle,
+    Connecting,
+    Live,
+    Error(String),
+}
+
+impl FeedState {
+    fn label(&self) -> &'static str {
+        match self {
+            FeedState::Idle => "IDLE",
+            FeedState::Connecting => "CONNECTING",
+            FeedState::Live => "LIVE",
+            FeedState::Error(_) => "FEED ERROR",
+        }
+    }
+}
+
 struct Sample {
     raw: Arc<Frame>,
     out: Arc<Frame>,
     fps: f32,
     process_ms: f32,
+    capture_ms: f32,
+    decode_ms: f32,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -82,6 +106,8 @@ pub struct CamCamApp {
     sent_cfg: PipelineConfig,
     cmd_tx: Sender<WorkerCmd>,
     samples: Receiver<Sample>,
+    feed: FeedState,
+    feed_rx: Receiver<FeedState>,
     raw_tex: Option<egui::TextureHandle>,
     out_tex: Option<egui::TextureHandle>,
     raw_dims: (u32, u32),
@@ -89,6 +115,8 @@ pub struct CamCamApp {
     last_out: Option<Arc<Frame>>,
     fps: f32,
     process_ms: f32,
+    capture_ms: f32,
+    decode_ms: f32,
     paused: bool,
     compare: bool,
     split: f32,
@@ -128,7 +156,7 @@ impl CamCamApp {
         };
         let vcam_ready = sink.is_some();
         let publish = saved.publish && registered;
-        let (cmd_tx, samples) = spawn_worker(saved.config.clone(), sink);
+        let (cmd_tx, samples, feed_rx) = spawn_worker(saved.config.clone(), sink);
         if saved.start_paused {
             let _ = cmd_tx.send(WorkerCmd::Paused(true));
         }
@@ -142,13 +170,17 @@ impl CamCamApp {
             sent_cfg: saved.config.clone(),
             cmd_tx,
             samples,
+            feed: FeedState::Idle,
+            feed_rx,
             raw_tex: None,
             out_tex: None,
             raw_dims: (960, 540),
-            out_dims: (1920, 1080),
+            out_dims: (1280, 720),
             last_out: None,
             fps: 0.0,
             process_ms: 0.0,
+            capture_ms: 0.0,
+            decode_ms: 0.0,
             paused: saved.start_paused,
             compare: saved.compare,
             split: 0.5,
@@ -190,6 +222,9 @@ impl CamCamApp {
     }
 
     fn poll_worker(&mut self, ctx: &egui::Context) {
+        while let Ok(feed) = self.feed_rx.try_recv() {
+            self.feed = feed;
+        }
         let mut latest = None;
         while let Ok(sample) = self.samples.try_recv() {
             latest = Some(sample);
@@ -204,6 +239,8 @@ impl CamCamApp {
         self.out_dims = (sample.out.width, sample.out.height);
         self.fps = sample.fps;
         self.process_ms = sample.process_ms;
+        self.capture_ms = sample.capture_ms;
+        self.decode_ms = sample.decode_ms;
         self.last_out = Some(sample.out.clone());
 
         if self.tab != Tab::Preview {
@@ -233,6 +270,14 @@ impl CamCamApp {
             texture.set(out_image, TextureOptions::LINEAR);
         } else {
             self.out_tex = Some(ctx.load_texture("camcam-out", out_image, TextureOptions::LINEAR));
+        }
+    }
+
+    fn frame_ms(&self) -> f32 {
+        if self.fps > 0.5 {
+            1000.0 / self.fps
+        } else {
+            self.capture_ms.max(self.decode_ms + self.process_ms)
         }
     }
 
@@ -342,7 +387,13 @@ impl CamCamApp {
             ui.label(egui::RichText::new("CamCam").font(theme::bold(15.0)).color(theme::INK));
             ui.add_space(6.0);
             theme::chip(ui, "CLEAN ROOM", theme::MUTED, Some(theme::BRAND_PINK));
-            theme::chip(ui, "TEST SOURCE", theme::MUTED, Some(theme::BRAND_YELLOW));
+            let (source_chip, source_color) = match self.feed {
+                FeedState::Live => ("LIVE SOURCE", theme::GREEN),
+                FeedState::Connecting => ("CONNECTING", theme::AMBER),
+                FeedState::Error(_) => ("FEED OFFLINE", theme::AMBER),
+                FeedState::Idle => ("SOURCE IDLE", theme::MUTED),
+            };
+            theme::chip(ui, source_chip, theme::MUTED, Some(source_color));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::window_button(ui, Icon::Close, true).clicked() {
@@ -441,7 +492,7 @@ impl CamCamApp {
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("Preview").font(theme::bold(21.0)).color(theme::INK));
                 ui.label(
-                    egui::RichText::new("EOS 1300D · simulated live view through the real pipeline")
+                    egui::RichText::new("EOS 1300D · live view through the denoise and upscale pipeline")
                         .size(11.5)
                         .color(theme::MUTED),
                 );
@@ -457,7 +508,12 @@ impl CamCamApp {
                 let (status, color) = if self.paused {
                     ("PAUSED", theme::AMBER)
                 } else {
-                    ("LIVE · TEST", theme::GREEN)
+                    match self.feed {
+                        FeedState::Live => ("LIVE · EOS", theme::GREEN),
+                        FeedState::Connecting => ("CONNECTING", theme::AMBER),
+                        FeedState::Error(_) => ("NO FEED", theme::AMBER),
+                        FeedState::Idle => ("IDLE", theme::MUTED),
+                    }
                 };
                 theme::chip(ui, status, color, Some(color));
                 theme::chip(
@@ -486,12 +542,16 @@ impl CamCamApp {
                 theme::GREEN,
             );
             ui.add_space(10.0);
+            let breakdown = format!(
+                "USB {:.0} · decode {:.0} · pipe {:.0} ms",
+                self.capture_ms, self.decode_ms, self.process_ms
+            );
             theme::metric_card(
                 ui,
                 width,
                 "Frame time",
-                &format!("{:.0} ms", self.process_ms),
-                "CPU · single thread",
+                &format!("{:.0} ms", self.frame_ms()),
+                &breakdown,
                 theme::BRAND_BLUE,
             );
             ui.add_space(10.0);
@@ -500,7 +560,12 @@ impl CamCamApp {
                 width,
                 "Sensor feed",
                 &format!("{}×{}", self.raw_dims.0, self.raw_dims.1),
-                "synthetic 16:9",
+                match self.feed {
+                    FeedState::Live => "EOS live view",
+                    FeedState::Connecting => "connecting",
+                    FeedState::Error(_) => "no feed",
+                    FeedState::Idle => "idle",
+                },
                 theme::BRAND_YELLOW,
             );
             ui.add_space(10.0);
@@ -517,7 +582,7 @@ impl CamCamApp {
         ui.add_space(14.0);
         ui.label(
             egui::RichText::new(
-                "The preview is generated at 960 × 540 with grain and motion so the denoiser and upscaler have real work. The EOS PTP feed replaces it once the clean-room transport lands.",
+                "Live view streams from the EOS 1300D over USB PTP, is centre-cropped to 16:9, then denoised, sharpened and upscaled. The virtual camera republishes the processed frames.",
             )
             .size(11.0)
             .color(theme::MUTED.gamma_multiply(0.9)),
@@ -609,22 +674,34 @@ impl CamCamApp {
                     painter,
                     pos2(image_rect.left() + 12.0, image_rect.bottom() - 12.0),
                     false,
-                    &format!("{:.0} FPS · {:.1} MS", self.fps, self.process_ms),
+                    &format!("{:.0} FPS · PIPE {:.1} MS", self.fps, self.process_ms),
                     if self.paused { theme::AMBER } else { theme::GREEN },
                 );
             }
             _ => {
+                let (title, detail) = match &self.feed {
+                    FeedState::Connecting => (
+                        "Connecting to the EOS…",
+                        "Switching the body into remote live view".to_owned(),
+                    ),
+                    FeedState::Error(error) => ("Camera feed unavailable", short(error, 90)),
+                    FeedState::Live => ("Waiting for the first frame…", "USB PTP live view".to_owned()),
+                    FeedState::Idle => (
+                        "Preview paused",
+                        "Open Preview to reconnect the camera".to_owned(),
+                    ),
+                };
                 painter.text(
                     pos2(image_rect.center().x, image_rect.center().y - 9.0),
                     Align2::CENTER_CENTER,
-                    "Starting test source…",
+                    title,
                     theme::bold(15.0),
                     theme::MUTED,
                 );
                 painter.text(
                     pos2(image_rect.center().x, image_rect.center().y + 14.0),
                     Align2::CENTER_CENTER,
-                    "960 × 540 synthetic live view",
+                    detail,
                     FontId::new(11.0, FontFamily::Proportional),
                     theme::MUTED.gamma_multiply(0.7),
                 );
@@ -787,16 +864,29 @@ impl CamCamApp {
     fn source_card(&mut self, ui: &mut egui::Ui) {
         theme::inset_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            theme::section_label(ui, "Test source");
-            ui.add_space(4.0);
-            slider_row(ui, "Sensor noise", &mut self.cfg.test_noise, 0.3, true);
+            theme::section_label(ui, "Live source");
+            ui.add_space(6.0);
+            theme::key_value(
+                ui,
+                "State",
+                self.feed.label(),
+            );
+            theme::key_value(
+                ui,
+                "Frame",
+                format!("{}×{}", self.raw_dims.0, self.raw_dims.1),
+            );
             ui.add_space(8.0);
+            let detail = match &self.feed {
+                FeedState::Live => "EOS 1300D live view over USB PTP. The capture frame is cropped to 16:9 before denoise and upscaling.",
+                FeedState::Connecting => "Switching the body into remote live view.",
+                FeedState::Error(error) => error.as_str(),
+                FeedState::Idle => "Open Preview or publish to wake the camera feed.",
+            };
             ui.label(
-                egui::RichText::new(
-                    "Adds per-pixel grain and a moving scene so the filters are visible. Set to zero when a real feed is connected.",
-                )
-                .size(11.0)
-                .color(theme::MUTED),
+                egui::RichText::new(short(detail, 220))
+                    .size(11.0)
+                    .color(theme::MUTED),
             );
         });
     }
@@ -807,8 +897,15 @@ impl CamCamApp {
             theme::section_label(ui, "Performance");
             ui.add_space(8.0);
             theme::key_value(ui, "Frame rate", format!("{:.1} fps", self.fps));
-            theme::key_value(ui, "Frame time", format!("{:.1} ms", self.process_ms));
-            theme::key_value(ui, "Path", "CPU · f32 · single thread");
+            theme::key_value(
+                ui,
+                "Frame time",
+                format!("{:.1} ms", self.frame_ms()),
+            );
+            theme::key_value(ui, "USB read", format!("{:.1} ms", self.capture_ms));
+            theme::key_value(ui, "JPEG decode", format!("{:.1} ms", self.decode_ms));
+            theme::key_value(ui, "Pipeline", format!("{:.1} ms", self.process_ms));
+            theme::key_value(ui, "Path", "CPU · fixed-point · rayon");
             theme::key_value(ui, "Budget", "33.3 ms");
             ui.add_space(10.0);
             theme::divider(ui);
@@ -878,7 +975,19 @@ impl CamCamApp {
             ui.add_space(6.0);
             theme::key_value(ui, "VID / PID", "0x04A9 / 0x32B4");
             theme::key_value(ui, "Transport", "USB 2.0 · PTP containers");
-            theme::key_value(ui, "Driver", "wpdmtp (untouched)");
+            theme::key_value(ui, "Driver", "wpdmtp · MTP extension channel");
+            let (feed_color, feed_text) = match &self.feed {
+                FeedState::Live => (theme::GREEN, "Live".to_owned()),
+                FeedState::Connecting => (theme::AMBER, "Connecting".to_owned()),
+                FeedState::Error(error) => (theme::AMBER, format!("Error · {}", short(error, 70))),
+                FeedState::Idle => (theme::MUTED, "Idle".to_owned()),
+            };
+            ui.horizontal(|ui| {
+                theme::key_value(ui, "Live view", feed_text);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::chip(ui, self.feed.label(), feed_color, Some(feed_color));
+                });
+            });
             ui.add_space(8.0);
             ui.label(egui::RichText::new(&probe.detail).size(11.5).color(theme::MUTED));
             if !probe.devices.is_empty() {
@@ -895,12 +1004,20 @@ impl CamCamApp {
 
         ui.add_space(14.0);
         if probe.accessible {
-            callout(
-                ui,
-                theme::AMBER,
-                "Driver rebind is deliberate",
-                "The 1300D stays on Windows MTP until CamCam's virtual camera exists. Rebinding to WinUSB now would break the EOS Webcam Utility entry you currently rely on. CamCam will own the switch once the DirectShow source is ready.",
-            );
+            match &self.feed {
+                FeedState::Error(error) => callout(
+                    ui,
+                    theme::AMBER,
+                    "Live view did not start",
+                    &short(error, 240),
+                ),
+                _ => callout(
+                    ui,
+                    theme::GREEN,
+                    "Streaming through the MTP extension channel",
+                    "The 1300D keeps the Windows wpdmtp driver, so the EOS Webcam Utility entry stays intact. CamCam sends Canon vendor opcodes through WPD, receives JPEG live-view frames, denoises and upscales them, and republishes the result to its own virtual camera.",
+                ),
+            }
         } else {
             callout(
                 ui,
@@ -1201,14 +1318,13 @@ impl CamCamApp {
         ui.columns(2, |cols| {
             theme::inset_frame().show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
-                theme::section_label(ui, "Test source");
+                theme::section_label(ui, "Capture");
                 ui.add_space(4.0);
-                slider_row(ui, "Sensor noise", &mut self.cfg.test_noise, 0.3, true);
                 slider_row(ui, "Unsharp mask", &mut self.cfg.sharpen, 1.0, true);
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "Noise drives the denoiser showcase; sharpening applies after denoise and before scaling.",
+                        "Sharpening applies after denoise and before scaling. The capture source is the EOS live view.",
                     )
                     .size(11.0)
                     .color(theme::MUTED),
@@ -1391,9 +1507,91 @@ impl eframe::App for CamCamApp {
 fn spawn_worker(
     config: PipelineConfig,
     vcam: Option<Arc<Mutex<vcam::Output>>>,
-) -> (Sender<WorkerCmd>, Receiver<Sample>) {
+) -> (
+    Sender<WorkerCmd>,
+    Receiver<Sample>,
+    Receiver<FeedState>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (sample_tx, sample_rx) = mpsc::sync_channel(2);
+    let (feed_tx, feed_rx) = mpsc::channel();
+    let (frame_tx, frame_rx) = mpsc::sync_channel::<(Vec<u8>, f32)>(1);
+    let needed = Arc::new(AtomicBool::new(true));
+    let running = Arc::new(AtomicBool::new(true));
+
+    {
+        let feed_tx = feed_tx.clone();
+        let needed = needed.clone();
+        let running = running.clone();
+        std::thread::spawn(move || {
+            let announce = |feed: &mut FeedState, next: FeedState| {
+                if *feed != next {
+                    *feed = next.clone();
+                    let _ = feed_tx.send(next);
+                }
+            };
+            let mut live: Option<LiveView> = None;
+            let mut feed = FeedState::Idle;
+            let mut last_attempt: Option<Instant> = None;
+            let mut last_digest = 0u64;
+
+            while running.load(Ordering::Relaxed) {
+                if !needed.load(Ordering::Relaxed) {
+                    if live.take().is_some() {
+                        announce(&mut feed, FeedState::Idle);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                    continue;
+                }
+                if live.is_none() {
+                    let due = last_attempt
+                        .map(|attempt| attempt.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if !due {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    last_attempt = Some(Instant::now());
+                    announce(&mut feed, FeedState::Connecting);
+                    match LiveView::open() {
+                        Ok(view) => {
+                            live = Some(view);
+                            last_digest = 0;
+                            announce(&mut feed, FeedState::Live);
+                        }
+                        Err(error) => {
+                            announce(&mut feed, FeedState::Error(error));
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                    }
+                }
+
+                let Some(view) = live.as_ref() else {
+                    continue;
+                };
+                let grab_started = Instant::now();
+                match view.frame() {
+                    Ok(Some(jpeg)) => {
+                        let capture_ms = grab_started.elapsed().as_secs_f32() * 1000.0;
+                        let digest = fnv1a(&jpeg);
+                        if digest == last_digest {
+                            std::thread::sleep(Duration::from_millis(3));
+                            continue;
+                        }
+                        last_digest = digest;
+                        let _ = frame_tx.try_send((jpeg, capture_ms));
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(error) => {
+                        live = None;
+                        last_attempt = Some(Instant::now());
+                        announce(&mut feed, FeedState::Error(error));
+                    }
+                }
+            }
+        });
+    }
 
     std::thread::spawn(move || {
         let mut processor = Processor::new();
@@ -1401,7 +1599,6 @@ fn spawn_worker(
         let mut paused = false;
         let mut publish = false;
         let mut active = true;
-        let mut phase = 0.0f32;
         let mut last_sent = Instant::now();
         let mut fps = 0.0f32;
 
@@ -1439,15 +1636,30 @@ fn spawn_worker(
             } else {
                 false
             };
-            if paused || (!active && !consumer) {
-                std::thread::sleep(Duration::from_millis(40));
+            let want = !paused && (active || consumer);
+            needed.store(want, Ordering::Relaxed);
+            if !want {
+                std::thread::sleep(Duration::from_millis(30));
                 continue;
             }
 
-            let started = Instant::now();
-            let raw = test_pattern(960, 540, phase, cfg.test_noise);
+            let (jpeg, capture_ms) = match frame_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(frame) => frame,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            let decode_started = Instant::now();
+            let raw = match decode_live_frame(&jpeg) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    eprintln!("[capture] {error}");
+                    continue;
+                }
+            };
+            let decode_ms = decode_started.elapsed().as_secs_f32() * 1000.0;
+            let process_started = Instant::now();
             let out = processor.process(&raw, &cfg);
-            let process_ms = started.elapsed().as_secs_f32() * 1000.0;
+            let process_ms = process_started.elapsed().as_secs_f32() * 1000.0;
             if publish && consumer {
                 if let Some(sink) = &vcam {
                     if let Ok(mut sink) = sink.lock() {
@@ -1455,7 +1667,6 @@ fn spawn_worker(
                     }
                 }
             }
-            phase += 1.0 / 30.0;
 
             let now = Instant::now();
             let elapsed = now.duration_since(last_sent).as_secs_f32();
@@ -1474,22 +1685,49 @@ fn spawn_worker(
                 out: Arc::new(out),
                 fps,
                 process_ms,
+                capture_ms,
+                decode_ms,
             };
             match sample_tx.try_send(sample) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => break,
             }
-
-            let spent = started.elapsed();
-            let budget = Duration::from_millis(33);
-            if spent < budget {
-                std::thread::sleep(budget - spent);
-            }
         }
+        running.store(false, Ordering::Relaxed);
     });
 
-    (cmd_tx, sample_rx)
+    (cmd_tx, sample_rx, feed_rx)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+fn decode_live_frame(jpeg: &[u8]) -> Result<Frame, String> {
+    let decoded = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg)
+        .map_err(|error| format!("JPEG decode: {error}"))?;
+    let rgb = decoded.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    let cropped_height = ((width as f32 * 9.0 / 16.0).round() as u32).max(2) & !1;
+    if height > cropped_height {
+        let top = ((height - cropped_height) / 2) & !1;
+        let cropped =
+            image::imageops::crop_imm(&rgb, 0, top, width, cropped_height).to_image();
+        Ok(Frame {
+            width,
+            height: cropped_height,
+            rgb: cropped.into_raw(),
+        })
+    } else {
+        Ok(Frame {
+            width,
+            height,
+            rgb: rgb.into_raw(),
+        })
+    }
 }
 
 fn settings_path() -> PathBuf {
@@ -1516,6 +1754,14 @@ fn rgba_bytes(frame: &Frame) -> Vec<u8> {
     out
 }
 
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        format!("{}…", text.chars().take(max).collect::<String>())
+    }
+}
+
 fn page_header(ui: &mut egui::Ui, title: &str, caption: &str) {
     ui.label(egui::RichText::new(title).font(theme::bold(21.0)).color(theme::INK));
     ui.label(egui::RichText::new(caption).size(11.5).color(theme::MUTED));
@@ -1527,7 +1773,7 @@ fn preset_of(cfg: &PipelineConfig) -> Option<usize> {
         return Some(0);
     }
     if cfg.upscale == UpscaleMode::Lanczos3
-        && cfg.output_width == 1920
+        && cfg.output_width == 1280
         && cfg.temporal
         && cfg.spatial
         && (cfg.temporal_strength - 0.55).abs() < 0.015

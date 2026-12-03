@@ -14,9 +14,9 @@ fn pipeline_preserves_brightness_and_size() {
     let _ = processor.process(&raw, &cfg);
     let out = processor.process(&raw, &cfg);
 
-    assert_eq!((out.width, out.height), (1920, 1080));
+    assert_eq!((out.width, out.height), (1280, 720));
 
-    let center = sample(&out, 960, 540);
+    let center = sample(&out, 640, 360);
     assert!(
         center.iter().all(|&channel| channel > 200),
         "white ring center darkened: {center:?}"

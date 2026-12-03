@@ -1,5 +1,7 @@
 pub mod wpd;
 
+pub use wpd::{LiveView, find_eos_device};
+
 pub const CANON_VID: u16 = 0x04A9;
 pub const CANON_EOS_1300D_PID: u16 = 0x32B4;
 
@@ -46,7 +48,7 @@ pub fn probe() -> ProbeResult {
             } else {
                 let noun = if found.len() == 1 { "interface" } else { "interfaces" };
                 format!(
-                    "{} EOS live-view {noun} visible on USB. The camera is still owned by Windows MTP; CamCam does not touch the driver until its PTP session is ready. This status refreshes automatically.",
+                    "{} EOS live-view {noun} visible on USB. CamCam streams through the MTP extension channel, so the camera stays on the Windows driver. This status refreshes automatically.",
                     found.len()
                 )
             };

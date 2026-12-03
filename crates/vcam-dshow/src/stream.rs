@@ -4,7 +4,7 @@
 
 use crate::filter::Shared;
 use crate::media::VideoFormat;
-use camcam_vcam_shm::{Nv12View, SharedMemory, now_ms, pixel};
+use camcam_vcam_shm::{Nv12View, ReaderSignal, SharedMemory, now_ms, pixel};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -112,6 +112,7 @@ fn deliver(
         last_attempt: None,
         frame: Vec::new(),
     };
+    let reader = ReaderSignal::open().ok();
     let mut next_due = Instant::now();
     let mut frame_number: i64 = 0;
     let mut first = true;
@@ -135,6 +136,9 @@ fn deliver(
             // A paused live source delivers nothing.
             first = true;
             continue;
+        }
+        if let Some(reader) = &reader {
+            reader.beat();
         }
 
         let mut sample: Option<IMediaSample> = None;

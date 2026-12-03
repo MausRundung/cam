@@ -23,7 +23,7 @@ mod windows_map;
 #[cfg(windows)]
 pub use windows_config::{read_preferred_format, write_preferred_format};
 #[cfg(windows)]
-pub use windows_map::{SharedMemory, now_ms};
+pub use windows_map::{ReaderSignal, SharedMemory, now_ms};
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
@@ -46,6 +46,8 @@ pub const STALE_AFTER_MS: u64 = 1000;
 /// session. The suffix follows [`VERSION`] so old and new builds never share
 /// a mapping.
 pub const MAPPING_NAME: &str = "Local\\CamCamVirtualCamera.v1";
+/// Consumer heartbeat cell written by the virtual camera filter.
+pub const READER_MAPPING_NAME: &str = "Local\\CamCamVirtualCamera.reader.v1";
 
 /// Format the virtual camera offers first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

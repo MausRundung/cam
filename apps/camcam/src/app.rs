@@ -46,6 +46,7 @@ enum WorkerCmd {
     Config(PipelineConfig),
     Paused(bool),
     Publish(bool),
+    Active(bool),
 }
 
 struct Sample {
@@ -101,6 +102,8 @@ pub struct CamCamApp {
     probe: camcam_capture::ProbeResult,
     probing: bool,
     probe_rx: Option<Receiver<camcam_capture::ProbeResult>>,
+    probe_last: Instant,
+    worker_demand: bool,
     toast: Option<(String, f64)>,
     snapshot: Option<PathBuf>,
     settings_path: PathBuf,
@@ -159,6 +162,8 @@ impl CamCamApp {
             probe: camcam_capture::ProbeResult::default(),
             probing: false,
             probe_rx: None,
+            probe_last: Instant::now() - std::time::Duration::from_secs(10),
+            worker_demand: true,
             toast: None,
             snapshot: None,
             settings_path,
@@ -195,15 +200,28 @@ impl CamCamApp {
     }
 
     fn upload(&mut self, ctx: &egui::Context, sample: Sample) {
-        let raw = rgba_bytes(&sample.raw);
-        let raw_image = egui::ColorImage::from_rgba_unmultiplied(
-            [sample.raw.width as usize, sample.raw.height as usize],
-            &raw,
-        );
-        if let Some(texture) = self.raw_tex.as_mut() {
-            texture.set(raw_image, TextureOptions::LINEAR);
-        } else {
-            self.raw_tex = Some(ctx.load_texture("camcam-raw", raw_image, TextureOptions::LINEAR));
+        self.raw_dims = (sample.raw.width, sample.raw.height);
+        self.out_dims = (sample.out.width, sample.out.height);
+        self.fps = sample.fps;
+        self.process_ms = sample.process_ms;
+        self.last_out = Some(sample.out.clone());
+
+        if self.tab != Tab::Preview {
+            return;
+        }
+
+        if self.compare {
+            let raw = rgba_bytes(&sample.raw);
+            let raw_image = egui::ColorImage::from_rgba_unmultiplied(
+                [sample.raw.width as usize, sample.raw.height as usize],
+                &raw,
+            );
+            if let Some(texture) = self.raw_tex.as_mut() {
+                texture.set(raw_image, TextureOptions::LINEAR);
+            } else {
+                self.raw_tex =
+                    Some(ctx.load_texture("camcam-raw", raw_image, TextureOptions::LINEAR));
+            }
         }
 
         let out = rgba_bytes(&sample.out);
@@ -216,12 +234,14 @@ impl CamCamApp {
         } else {
             self.out_tex = Some(ctx.load_texture("camcam-out", out_image, TextureOptions::LINEAR));
         }
+    }
 
-        self.raw_dims = (sample.raw.width, sample.raw.height);
-        self.out_dims = (sample.out.width, sample.out.height);
-        self.fps = sample.fps;
-        self.process_ms = sample.process_ms;
-        self.last_out = Some(sample.out.clone());
+    fn sync_demand(&mut self) {
+        let demand = self.tab == Tab::Preview;
+        if demand != self.worker_demand {
+            self.worker_demand = demand;
+            let _ = self.cmd_tx.send(WorkerCmd::Active(demand));
+        }
     }
 
     fn start_probe(&mut self, ctx: &egui::Context) {
@@ -229,6 +249,7 @@ impl CamCamApp {
             return;
         }
         self.probing = true;
+        self.probe_last = Instant::now();
         let (tx, rx) = mpsc::channel();
         self.probe_rx = Some(rx);
         let ctx = ctx.clone();
@@ -245,10 +266,11 @@ impl CamCamApp {
         };
         match rx.try_recv() {
             Ok(result) => {
+                let was_found = self.probe.accessible;
                 let found = result.accessible;
                 self.probe = result;
                 self.probing = false;
-                if found {
+                if found && !was_found {
                     self.set_toast(ctx, "EOS PTP device detected on USB");
                 }
             }
@@ -872,12 +894,21 @@ impl CamCamApp {
         });
 
         ui.add_space(14.0);
-        callout(
-            ui,
-            theme::AMBER,
-            "Driver rebind is deliberate",
-            "The 1300D stays on Windows MTP until CamCam's virtual camera exists. Rebinding to WinUSB now would break the EOS Webcam Utility entry you currently rely on. CamCam will own the switch once the DirectShow source is ready.",
-        );
+        if probe.accessible {
+            callout(
+                ui,
+                theme::AMBER,
+                "Driver rebind is deliberate",
+                "The 1300D stays on Windows MTP until CamCam's virtual camera exists. Rebinding to WinUSB now would break the EOS Webcam Utility entry you currently rely on. CamCam will own the switch once the DirectShow source is ready.",
+            );
+        } else {
+            callout(
+                ui,
+                theme::AMBER,
+                "Camera asleep or switched off",
+                "The 1300D removes its USB device when it auto-powers off, which is why it often looks missing. Half-press the shutter or turn the camera back on and this page updates by itself within two seconds. Setting Auto power off to Off in the camera menu prevents it entirely.",
+            );
+        }
         ui.add_space(14.0);
         self.roadmap_card(ui);
     }
@@ -907,7 +938,7 @@ impl CamCamApp {
                     "Temporal + edge-aware spatial, Lanczos3.",
                 ),
                 (
-                    false,
+                    true,
                     false,
                     "Virtual camera",
                     "DirectShow source filter fed by shared memory.",
@@ -1290,6 +1321,9 @@ impl eframe::App for CamCamApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker(ctx);
         self.poll_probe(ctx);
+        if !self.probing && self.probe_last.elapsed() >= std::time::Duration::from_secs(2) {
+            self.start_probe(ctx);
+        }
         self.shortcuts(ctx);
 
         egui::TopBottomPanel::top("camcam-title")
@@ -1349,7 +1383,8 @@ impl eframe::App for CamCamApp {
 
         self.persist_tick();
         self.toast_overlay(ctx);
-        ctx.request_repaint_after(Duration::from_millis(16));
+        self.sync_demand();
+        ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
@@ -1365,6 +1400,7 @@ fn spawn_worker(
         let mut cfg = config;
         let mut paused = false;
         let mut publish = false;
+        let mut active = true;
         let mut phase = 0.0f32;
         let mut last_sent = Instant::now();
         let mut fps = 0.0f32;
@@ -1375,6 +1411,7 @@ fn spawn_worker(
                 match cmd_rx.try_recv() {
                     Ok(WorkerCmd::Config(next)) => cfg = next,
                     Ok(WorkerCmd::Paused(next)) => paused = next,
+                    Ok(WorkerCmd::Active(next)) => active = next,
                     Ok(WorkerCmd::Publish(next)) => {
                         publish = next;
                         if !next {
@@ -1395,7 +1432,14 @@ fn spawn_worker(
             if stop {
                 break;
             }
-            if paused {
+            let consumer = if publish {
+                vcam.as_ref()
+                    .and_then(|sink| sink.lock().ok().map(|sink| sink.consumer_active()))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if paused || (!active && !consumer) {
                 std::thread::sleep(Duration::from_millis(40));
                 continue;
             }
@@ -1404,7 +1448,7 @@ fn spawn_worker(
             let raw = test_pattern(960, 540, phase, cfg.test_noise);
             let out = processor.process(&raw, &cfg);
             let process_ms = started.elapsed().as_secs_f32() * 1000.0;
-            if publish {
+            if publish && consumer {
                 if let Some(sink) = &vcam {
                     if let Ok(mut sink) = sink.lock() {
                         sink.publish(&out);

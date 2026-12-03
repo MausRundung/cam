@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use camcam_core::Frame;
-use camcam_vcam_shm::{Nv12View, SharedMemory, now_ms, rgb_to_nv12};
+use camcam_vcam_shm::{Nv12View, ReaderSignal, SharedMemory, now_ms, rgb_to_nv12};
 use windows::Win32::Foundation::FreeLibrary;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
@@ -175,17 +175,26 @@ pub fn unregister() -> Result<(), String> {
 /// Producer side of the shared-memory transport.
 pub struct Output {
     shm: SharedMemory,
+    reader: ReaderSignal,
     nv12: Vec<u8>,
 }
 
 impl Output {
     pub fn open() -> Result<Self, String> {
         SharedMemory::create()
-            .map(|shm| Self {
+            .and_then(|shm| ReaderSignal::open().map(|reader| (shm, reader)))
+            .map(|(shm, reader)| Self {
                 shm,
+                reader,
                 nv12: Vec::new(),
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// True while a video app is actively pulling frames from the filter.
+    pub fn consumer_active(&self) -> bool {
+        let beat = self.reader.last_beat();
+        beat != 0 && now_ms().saturating_sub(beat) <= 1500
     }
 
     pub fn publish(&mut self, frame: &Frame) -> bool {

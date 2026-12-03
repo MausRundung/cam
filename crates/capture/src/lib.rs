@@ -1,3 +1,5 @@
+pub mod wpd;
+
 pub const CANON_VID: u16 = 0x04A9;
 pub const CANON_EOS_1300D_PID: u16 = 0x32B4;
 
@@ -40,11 +42,11 @@ pub fn probe() -> ProbeResult {
             }
 
             let detail = if found.is_empty() {
-                "No EOS live-view interface on USB. Check that the camera is powered on and the cable is seated; CamCam does not need the driver to enumerate it.".to_owned()
+                "The EOS is not on USB. The 1300D drops its USB connection when it auto-powers off, so half-press the shutter to wake it or set Auto power off to Off in the camera menu. This check repeats every couple of seconds.".to_owned()
             } else {
                 let noun = if found.len() == 1 { "interface" } else { "interfaces" };
                 format!(
-                    "{} EOS live-view {noun} visible on USB. The camera is still owned by Windows MTP; CamCam does not touch the driver until its virtual camera is ready.",
+                    "{} EOS live-view {noun} visible on USB. The camera is still owned by Windows MTP; CamCam does not touch the driver until its PTP session is ready. This status refreshes automatically.",
                     found.len()
                 )
             };

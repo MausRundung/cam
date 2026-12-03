@@ -1,6 +1,6 @@
 //! Windows named file mapping that backs the frame [`Region`].
 
-use crate::{MAPPING_NAME, REGION_BYTES, Region};
+use crate::{MAPPING_NAME, READER_MAPPING_NAME, REGION_BYTES, Region};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
@@ -93,6 +93,72 @@ impl SharedMemory {
 impl Drop for SharedMemory {
     fn drop(&mut self) {
         // SAFETY: view and handle were created in `map` and are released once.
+        unsafe {
+            let _ = UnmapViewOfFile(self.view);
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Tiny shared cell where the DirectShow consumer stamps the time it last
+/// pulled a frame. The producer reads it to skip work while no application is
+/// using the virtual camera.
+pub struct ReaderSignal {
+    handle: HANDLE,
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+}
+
+// SAFETY: the handle and view are process-wide kernel objects; the cell is
+// only touched with volatile 64-bit reads and writes.
+unsafe impl Send for ReaderSignal {}
+unsafe impl Sync for ReaderSignal {}
+
+impl ReaderSignal {
+    /// Creates or opens the reader cell on either side.
+    pub fn open() -> windows::core::Result<Self> {
+        let name = HSTRING::from(READER_MAPPING_NAME);
+        // SAFETY: plain Win32 calls with a fixed 8-byte size.
+        unsafe {
+            let handle = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                std::mem::size_of::<u64>() as u32,
+                &name,
+            )?;
+            let view = MapViewOfFile(
+                handle,
+                FILE_MAP_ALL_ACCESS,
+                0,
+                0,
+                std::mem::size_of::<u64>(),
+            );
+            if view.Value.is_null() {
+                let err = windows::core::Error::from_thread();
+                let _ = CloseHandle(handle);
+                return Err(err);
+            }
+            Ok(Self { handle, view })
+        }
+    }
+
+    /// Consumer side: records that a frame was pulled now.
+    pub fn beat(&self) {
+        // SAFETY: the view is an 8-byte, 8-aligned mapping owned by self.
+        unsafe { std::ptr::write_volatile(self.view.Value.cast::<u64>(), now_ms()) };
+    }
+
+    /// Producer side: timestamp of the last pull, or 0 when never pulled.
+    pub fn last_beat(&self) -> u64 {
+        // SAFETY: as above; 64-bit aligned volatile read is atomic on x86-64.
+        unsafe { std::ptr::read_volatile(self.view.Value.cast::<u64>()) }
+    }
+}
+
+impl Drop for ReaderSignal {
+    fn drop(&mut self) {
+        // SAFETY: view and handle are owned and released once.
         unsafe {
             let _ = UnmapViewOfFile(self.view);
             let _ = CloseHandle(self.handle);

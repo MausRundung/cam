@@ -3,21 +3,42 @@ use std::f32::consts::PI;
 use camcam_core::{Frame, PipelineConfig, UpscaleMode};
 use rayon::prelude::*;
 
+const LANCZOS_Q: i32 = 14;
+const LANCZOS_ONE: i32 = 1 << LANCZOS_Q;
+const LANCZOS_HALF: i32 = LANCZOS_ONE / 2;
+
+struct LanczosTables {
+    sw: usize,
+    sh: usize,
+    ow: usize,
+    oh: usize,
+    x: Vec<(isize, [i16; 6])>,
+    y: Vec<(isize, [i16; 6])>,
+}
+
 pub struct Processor {
     previous: Option<Frame>,
+    lanczos_tmp: Vec<u8>,
+    lanczos_tables: Option<LanczosTables>,
+    spatial_lut: Option<(u32, Vec<u16>)>,
 }
 
 impl Processor {
     pub fn new() -> Self {
-        Self { previous: None }
+        Self {
+            previous: None,
+            lanczos_tmp: Vec::new(),
+            lanczos_tables: None,
+            spatial_lut: None,
+        }
     }
 
     pub fn process(&mut self, input: &Frame, cfg: &PipelineConfig) -> Frame {
-        let mut current = input.clone();
-
-        if cfg.spatial && cfg.spatial_strength > 0.001 {
-            current = spatial_denoise(&current, cfg.spatial_strength);
-        }
+        let mut current = if cfg.spatial && cfg.spatial_strength > 0.001 {
+            spatial_denoise(input, cfg.spatial_strength, &mut self.spatial_lut)
+        } else {
+            input.clone()
+        };
 
         if cfg.temporal {
             if let Some(previous) = &self.previous {
@@ -25,8 +46,10 @@ impl Processor {
                     current = temporal_blend(previous, &current, cfg.temporal_strength);
                 }
             }
+            self.previous = Some(current.clone());
+        } else {
+            self.previous = None;
         }
-        self.previous = Some(current.clone());
 
         if cfg.sharpen > 0.001 {
             current = sharpen(&current, cfg.sharpen);
@@ -42,7 +65,13 @@ impl Processor {
                 if width == current.width && height == current.height {
                     current
                 } else {
-                    lanczos3(&current, width, height)
+                    lanczos3(
+                        &current,
+                        width,
+                        height,
+                        &mut self.lanczos_tmp,
+                        &mut self.lanczos_tables,
+                    )
                 }
             }
         }
@@ -202,18 +231,30 @@ fn hash3(mut x: u32, mut y: u32, mut z: u32) -> u32 {
     h
 }
 
+const fn motion_table() -> [u16; 256] {
+    let mut table = [0u16; 256];
+    let mut i = 0;
+    while i < 256 {
+        let excess = if i > 6 { i - 6 } else { 0 };
+        let motion = excess * 256 / 30;
+        table[i] = if motion > 256 { 256 } else { motion as u16 };
+        i += 1;
+    }
+    table
+}
+
+static MOTION: [u16; 256] = motion_table();
+
 fn temporal_blend(previous: &Frame, current: &Frame, strength: f32) -> Frame {
-    let s = strength.clamp(0.0, 0.95);
+    let s = (strength.clamp(0.0, 0.95) * 256.0).round() as u32;
     let rgb: Vec<u8> = current
         .rgb
         .par_iter()
         .zip(previous.rgb.par_iter())
         .map(|(&c, &p)| {
-            let cf = c as f32;
-            let pf = p as f32;
-            let motion = ((pf - cf).abs() - 6.0) / 30.0;
-            let w = s * (1.0 - motion.clamp(0.0, 1.0));
-            (pf * w + cf * (1.0 - w)).round().clamp(0.0, 255.0) as u8
+            let motion = MOTION[p.abs_diff(c) as usize] as u32;
+            let w = (s * (256 - motion)) >> 8;
+            ((p as u32 * w + c as u32 * (256 - w) + 128) >> 8) as u8
         })
         .collect();
     Frame {
@@ -223,62 +264,83 @@ fn temporal_blend(previous: &Frame, current: &Frame, strength: f32) -> Frame {
     }
 }
 
-fn spatial_denoise(frame: &Frame, strength: f32) -> Frame {
-    let w = frame.width as isize;
-    let h = frame.height as isize;
-    let s = strength.clamp(0.0, 1.0);
-    let sigma = 3.0 + 30.0 * s;
-    let k = 1.0 / (2.0 * sigma * sigma);
-    let row_len = frame.width as usize * 3;
-    let mut out = frame.rgb.clone();
-
-    out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
-        let y = y as isize;
-        for x in 0..w {
-            let src = ((y * w + x) * 3) as usize;
-            let cr = frame.rgb[src] as f32;
-            let cg = frame.rgb[src + 1] as f32;
-            let cb = frame.rgb[src + 2] as f32;
-            let mut sr = 0.0f32;
-            let mut sg = 0.0f32;
-            let mut sb = 0.0f32;
-            let mut sw = 0.0f32;
-
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let xx = (x + dx).clamp(0, w - 1);
-                    let yy = (y + dy).clamp(0, h - 1);
-                    let j = ((yy * w + xx) * 3) as usize;
-                    let pr = frame.rgb[j] as f32;
-                    let pg = frame.rgb[j + 1] as f32;
-                    let pb = frame.rgb[j + 2] as f32;
-                    let dr = pr - cr;
-                    let dg = pg - cg;
-                    let db = pb - cb;
-                    let spatial = if dx == 0 && dy == 0 {
-                        3.0
-                    } else if dx == 0 || dy == 0 {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    let range = 1.0 / (1.0 + (dr * dr + dg * dg + db * db) * k);
-                    let weight = spatial * range;
-                    sr += pr * weight;
-                    sg += pg * weight;
-                    sb += pb * weight;
-                    sw += weight;
-                }
-            }
-
-            if sw > 0.0 {
-                let dst = (x * 3) as usize;
-                row[dst] = (sr / sw).round().clamp(0.0, 255.0) as u8;
-                row[dst + 1] = (sg / sw).round().clamp(0.0, 255.0) as u8;
-                row[dst + 2] = (sb / sw).round().clamp(0.0, 255.0) as u8;
-            }
+fn spatial_lut(strength: f32, cache: &mut Option<(u32, Vec<u16>)>) -> &[u16] {
+    let key = strength.clamp(0.0, 1.0).to_bits();
+    let rebuild = cache.as_ref().is_none_or(|(cached, _)| *cached != key);
+    if rebuild {
+        let s = f32::from_bits(key);
+        let sigma = 3.0 + 30.0 * s;
+        let k = 1.0 / (2.0 * sigma * sigma);
+        let mut table = vec![0u16; 65536];
+        for (distance, slot) in table.iter_mut().enumerate() {
+            *slot = (256.0 / (1.0 + distance as f32 * k))
+                .round()
+                .clamp(0.0, 256.0) as u16;
         }
-    });
+        *cache = Some((key, table));
+    }
+    &cache.as_ref().expect("table was built above").1
+}
+
+fn spatial_denoise(frame: &Frame, strength: f32, cache: &mut Option<(u32, Vec<u16>)>) -> Frame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let row_len = w * 3;
+    let src = &frame.rgb;
+    let lut = spatial_lut(strength, cache);
+    let mut out = vec![0u8; src.len()];
+
+    out.par_chunks_mut(row_len)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let y_prev = y.saturating_sub(1);
+            let y_next = (y + 1).min(h - 1);
+            let rows = [
+                &src[y_prev * row_len..y_prev * row_len + row_len],
+                &src[y * row_len..y * row_len + row_len],
+                &src[y_next * row_len..y_next * row_len + row_len],
+            ];
+
+            for x in 0..w {
+                let center_x = x * 3;
+                let cr = rows[1][center_x] as i32;
+                let cg = rows[1][center_x + 1] as i32;
+                let cb = rows[1][center_x + 2] as i32;
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sw = 0u32;
+
+                for dy in 0..3usize {
+                    for dx in 0..3usize {
+                        let xx = (x as isize + dx as isize - 1).clamp(0, w as isize - 1) as usize;
+                        let source = &rows[dy][xx * 3..xx * 3 + 3];
+                        let pr = source[0] as i32;
+                        let pg = source[1] as i32;
+                        let pb = source[2] as i32;
+                        let dr = pr - cr;
+                        let dg = pg - cg;
+                        let db = pb - cb;
+                        let distance = (dr * dr + dg * dg + db * db).min(65535) as usize;
+                        let spatial = match (dx, dy) {
+                            (1, 1) => 3u32,
+                            (0, 1) | (2, 1) | (1, 0) | (1, 2) => 2,
+                            _ => 1,
+                        };
+                        let weight = spatial * lut[distance] as u32;
+                        sr += pr as u32 * weight;
+                        sg += pg as u32 * weight;
+                        sb += pb as u32 * weight;
+                        sw += weight;
+                    }
+                }
+
+                let reciprocal = (65536 + sw / 2) / sw;
+                row[center_x] = ((sr * reciprocal) >> 16).min(255) as u8;
+                row[center_x + 1] = ((sg * reciprocal) >> 16).min(255) as u8;
+                row[center_x + 2] = ((sb * reciprocal) >> 16).min(255) as u8;
+            }
+        });
 
     Frame {
         width: frame.width,
@@ -288,37 +350,40 @@ fn spatial_denoise(frame: &Frame, strength: f32) -> Frame {
 }
 
 fn sharpen(frame: &Frame, amount: f32) -> Frame {
-    let a = amount.clamp(0.0, 1.0) * 1.6;
-    if a <= 0.001 {
+    let a = (amount.clamp(0.0, 1.0) * 1.6 * 256.0).round() as i32;
+    if a == 0 {
         return frame.clone();
     }
-    let w = frame.width as isize;
-    let h = frame.height as isize;
-    let row_len = frame.width as usize * 3;
-    let mut out = frame.rgb.clone();
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let row_len = w * 3;
+    let src = &frame.rgb;
+    let mut out = vec![0u8; src.len()];
 
-    out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
-        let y = y as isize;
-        for x in 0..w {
-            let src = ((y * w + x) * 3) as usize;
-            let dst = (x * 3) as usize;
-            let up = (((y - 1).clamp(0, h - 1) * w + x) * 3) as usize;
-            let down = (((y + 1).clamp(0, h - 1) * w + x) * 3) as usize;
-            let left = ((y * w + (x - 1).clamp(0, w - 1)) * 3) as usize;
-            let right = ((y * w + (x + 1).clamp(0, w - 1)) * 3) as usize;
-
-            for c in 0..3 {
-                let cur = frame.rgb[src + c] as f32;
-                let blur = (cur * 4.0
-                    + frame.rgb[up + c] as f32
-                    + frame.rgb[down + c] as f32
-                    + frame.rgb[left + c] as f32
-                    + frame.rgb[right + c] as f32)
-                    / 8.0;
-                row[dst + c] = (cur + (cur - blur) * a).round().clamp(0.0, 255.0) as u8;
+    out.par_chunks_mut(row_len)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let up = y.saturating_sub(1) * row_len;
+            let down = (y + 1).min(h - 1) * row_len;
+            let here = y * row_len;
+            for x in 0..w {
+                let left = x.saturating_sub(1) * 3;
+                let right = (x + 1).min(w - 1) * 3;
+                let center = x * 3;
+                for c in 0..3 {
+                    let cur = src[here + center + c] as i32;
+                    let blur = (cur * 4
+                        + src[up + center + c] as i32
+                        + src[down + center + c] as i32
+                        + src[here + left + c] as i32
+                        + src[here + right + c] as i32
+                        + 4)
+                        >> 3;
+                    let value = cur + (((cur - blur) * a) >> 8);
+                    row[center + c] = value.clamp(0, 255) as u8;
+                }
             }
-        }
-    });
+        });
 
     Frame {
         width: frame.width,
@@ -339,79 +404,118 @@ fn lanczos(x: f32) -> f32 {
     }
 }
 
-fn lanczos3(src: &Frame, out_w: u32, out_h: u32) -> Frame {
+fn lanczos3(
+    src: &Frame,
+    out_w: u32,
+    out_h: u32,
+    tmp: &mut Vec<u8>,
+    tables: &mut Option<LanczosTables>,
+) -> Frame {
     let sw = src.width as usize;
     let sh = src.height as usize;
     let ow = out_w as usize;
     let oh = out_h as usize;
 
-    let x_table = axis_table(sw, ow);
-    let y_table = axis_table(sh, oh);
-    let mut tmp = vec![0.0f32; ow * sh * 3];
+    let rebuild = match tables {
+        Some(cache) => cache.sw != sw || cache.sh != sh || cache.ow != ow || cache.oh != oh,
+        None => true,
+    };
+    if rebuild {
+        *tables = Some(LanczosTables {
+            sw,
+            sh,
+            ow,
+            oh,
+            x: axis_table(sw, ow),
+            y: axis_table(sh, oh),
+        });
+    }
+    let cache = tables.as_ref().expect("tables were built above");
+    let x_table = &cache.x;
+    let y_table = &cache.y;
 
+    let needed = ow * sh * 3;
+    if tmp.len() < needed {
+        tmp.resize(needed, 0);
+    }
+    let tmp = &mut tmp[..needed];
+
+    // Horizontal pass: contiguous reads and writes per source row.
     tmp.par_chunks_mut(ow * 3).enumerate().for_each(|(y, row)| {
         let source_row = y * sw * 3;
         for (ox, (base, weights)) in x_table.iter().enumerate() {
-            let mut sum = [0.0f32; 3];
+            let mut sum = [0i32; 3];
             for (tap, weight) in weights.iter().enumerate() {
-                if weight.abs() < 1e-6 {
+                let weight = *weight as i32;
+                if weight == 0 {
                     continue;
                 }
                 let sx = (base + tap as isize - 2).clamp(0, sw as isize - 1) as usize;
                 let i = source_row + sx * 3;
-                sum[0] += src.rgb[i] as f32 * weight;
-                sum[1] += src.rgb[i + 1] as f32 * weight;
-                sum[2] += src.rgb[i + 2] as f32 * weight;
+                sum[0] += src.rgb[i] as i32 * weight;
+                sum[1] += src.rgb[i + 1] as i32 * weight;
+                sum[2] += src.rgb[i + 2] as i32 * weight;
             }
             let o = ox * 3;
-            row[o] = sum[0];
-            row[o + 1] = sum[1];
-            row[o + 2] = sum[2];
+            row[o] = ((sum[0] + LANCZOS_HALF) >> LANCZOS_Q).clamp(0, 255) as u8;
+            row[o + 1] = ((sum[1] + LANCZOS_HALF) >> LANCZOS_Q).clamp(0, 255) as u8;
+            row[o + 2] = ((sum[2] + LANCZOS_HALF) >> LANCZOS_Q).clamp(0, 255) as u8;
         }
     });
 
+    // Vertical pass: accumulate whole source rows so the six taps stream
+    // through cache instead of being gathered column by column.
+    let stride = ow * 3;
     let mut out = Frame::new(out_w, out_h);
-    out.rgb.par_chunks_mut(ow * 3).enumerate().for_each(|(oy, row)| {
-        let (base, weights) = &y_table[oy];
-        for ox in 0..ow {
-            let mut sum = [0.0f32; 3];
+    out.rgb
+        .par_chunks_mut(stride)
+        .enumerate()
+        .map_init(|| vec![0i32; stride], |acc, (oy, row)| {
+            let (base, weights) = &y_table[oy];
+            acc.fill(0);
             for (tap, weight) in weights.iter().enumerate() {
-                if weight.abs() < 1e-6 {
+                let weight = *weight as i32;
+                if weight == 0 {
                     continue;
                 }
                 let sy = (base + tap as isize - 2).clamp(0, sh as isize - 1) as usize;
-                let i = (sy * ow + ox) * 3;
-                sum[0] += tmp[i] * weight;
-                sum[1] += tmp[i + 1] * weight;
-                sum[2] += tmp[i + 2] * weight;
+                let source = &tmp[sy * stride..(sy + 1) * stride];
+                for (a, s) in acc.iter_mut().zip(source) {
+                    *a += *s as i32 * weight;
+                }
             }
-            let o = ox * 3;
-            row[o] = sum[0].round().clamp(0.0, 255.0) as u8;
-            row[o + 1] = sum[1].round().clamp(0.0, 255.0) as u8;
-            row[o + 2] = sum[2].round().clamp(0.0, 255.0) as u8;
-        }
-    });
+            for (dst, a) in row.iter_mut().zip(acc.iter()) {
+                *dst = ((a + LANCZOS_HALF) >> LANCZOS_Q).clamp(0, 255) as u8;
+            }
+        })
+        .for_each(|_| {});
 
     out
 }
 
-fn axis_table(src: usize, dst: usize) -> Vec<(isize, [f32; 6])> {
+fn axis_table(src: usize, dst: usize) -> Vec<(isize, [i16; 6])> {
     let scale = src as f32 / dst as f32;
     let mut table = Vec::with_capacity(dst);
     for o in 0..dst {
         let center = (o as f32 + 0.5) * scale - 0.5;
         let base = center.floor() as isize;
-        let mut weights = [0.0f32; 6];
+        let mut weights = [0i16; 6];
+        let mut raw = [0.0f32; 6];
         let mut sum = 0.0f32;
         for tap in -2..=3 {
             let weight = lanczos(center - (base + tap) as f32);
-            weights[(tap + 2) as usize] = weight;
+            raw[(tap + 2) as usize] = weight;
             sum += weight;
         }
         if sum.abs() > 1e-6 {
-            for weight in &mut weights {
-                *weight /= sum;
+            let mut total = 0i32;
+            for (index, weight) in weights.iter_mut().enumerate() {
+                let fixed = (raw[index] / sum * LANCZOS_ONE as f32).round() as i32;
+                *weight = fixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                total += *weight as i32;
             }
+            weights[5] = (weights[5] as i32 + (LANCZOS_ONE - total))
+                .clamp(i16::MIN as i32, i16::MAX as i32) as i16;
         }
         table.push((base, weights));
     }

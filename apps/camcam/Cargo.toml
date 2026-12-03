@@ -1,0 +1,20 @@
+[package]
+name = "camcam"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CamCam — clean-room EOS live view with real-time denoise and upscaling"
+
+[[bin]]
+name = "camcam"
+path = "src/main.rs"
+
+[dependencies]
+camcam-core.workspace = true
+camcam-pipeline.workspace = true
+camcam-capture.workspace = true
+egui.workspace = true
+eframe.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true

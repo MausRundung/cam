@@ -1,0 +1,1591 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError, TrySendError};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use camcam_core::{Frame, PipelineConfig, UpscaleMode};
+use camcam_pipeline::{Processor, test_pattern};
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Rect, Sense,
+    Stroke, StrokeKind, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
+};
+
+use crate::theme::{self, Icon};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Preview,
+    Processing,
+    Camera,
+    Output,
+    Settings,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [
+        Tab::Preview,
+        Tab::Processing,
+        Tab::Camera,
+        Tab::Output,
+        Tab::Settings,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Preview => "Preview",
+            Tab::Processing => "Processing",
+            Tab::Camera => "Camera",
+            Tab::Output => "Output",
+            Tab::Settings => "Settings",
+        }
+    }
+}
+
+enum WorkerCmd {
+    Config(PipelineConfig),
+    Paused(bool),
+}
+
+struct Sample {
+    raw: Arc<Frame>,
+    out: Arc<Frame>,
+    fps: f32,
+    process_ms: f32,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Saved {
+    config: PipelineConfig,
+    compare: bool,
+    start_paused: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            config: PipelineConfig::default(),
+            compare: true,
+            start_paused: false,
+        }
+    }
+}
+
+pub struct CamCamApp {
+    tab: Tab,
+    cfg: PipelineConfig,
+    sent_cfg: PipelineConfig,
+    cmd_tx: Sender<WorkerCmd>,
+    samples: Receiver<Sample>,
+    raw_tex: Option<egui::TextureHandle>,
+    out_tex: Option<egui::TextureHandle>,
+    raw_dims: (u32, u32),
+    out_dims: (u32, u32),
+    last_out: Option<Arc<Frame>>,
+    fps: f32,
+    process_ms: f32,
+    paused: bool,
+    compare: bool,
+    split: f32,
+    start_paused: bool,
+    probe: camcam_capture::ProbeResult,
+    probing: bool,
+    probe_rx: Option<Receiver<camcam_capture::ProbeResult>>,
+    toast: Option<(String, f64)>,
+    snapshot: Option<PathBuf>,
+    settings_path: PathBuf,
+    saved_json: String,
+    save_deadline: Option<Instant>,
+}
+
+impl CamCamApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+
+        let settings_path = settings_path();
+        let saved = std::fs::read_to_string(&settings_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
+            .unwrap_or_default();
+
+        let (cmd_tx, samples) = spawn_worker(saved.config.clone());
+        if saved.start_paused {
+            let _ = cmd_tx.send(WorkerCmd::Paused(true));
+        }
+
+        let mut app = Self {
+            tab: Tab::Preview,
+            cfg: saved.config.clone(),
+            sent_cfg: saved.config.clone(),
+            cmd_tx,
+            samples,
+            raw_tex: None,
+            out_tex: None,
+            raw_dims: (960, 540),
+            out_dims: (1920, 1080),
+            last_out: None,
+            fps: 0.0,
+            process_ms: 0.0,
+            paused: saved.start_paused,
+            compare: saved.compare,
+            split: 0.5,
+            start_paused: saved.start_paused,
+            probe: camcam_capture::ProbeResult::default(),
+            probing: false,
+            probe_rx: None,
+            toast: None,
+            snapshot: None,
+            settings_path,
+            saved_json: serde_json::to_string(&saved).unwrap_or_default(),
+            save_deadline: None,
+        };
+        app.start_probe(&cc.egui_ctx);
+        app
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let keys = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+        ];
+        for (index, key) in keys.iter().enumerate() {
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(*key)) {
+                self.tab = Tab::ALL[index];
+            }
+        }
+    }
+
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        while let Ok(sample) = self.samples.try_recv() {
+            latest = Some(sample);
+        }
+        if let Some(sample) = latest {
+            self.upload(ctx, sample);
+        }
+    }
+
+    fn upload(&mut self, ctx: &egui::Context, sample: Sample) {
+        let raw = rgba_bytes(&sample.raw);
+        let raw_image = egui::ColorImage::from_rgba_unmultiplied(
+            [sample.raw.width as usize, sample.raw.height as usize],
+            &raw,
+        );
+        if let Some(texture) = self.raw_tex.as_mut() {
+            texture.set(raw_image, TextureOptions::LINEAR);
+        } else {
+            self.raw_tex = Some(ctx.load_texture("camcam-raw", raw_image, TextureOptions::LINEAR));
+        }
+
+        let out = rgba_bytes(&sample.out);
+        let out_image = egui::ColorImage::from_rgba_unmultiplied(
+            [sample.out.width as usize, sample.out.height as usize],
+            &out,
+        );
+        if let Some(texture) = self.out_tex.as_mut() {
+            texture.set(out_image, TextureOptions::LINEAR);
+        } else {
+            self.out_tex = Some(ctx.load_texture("camcam-out", out_image, TextureOptions::LINEAR));
+        }
+
+        self.raw_dims = (sample.raw.width, sample.raw.height);
+        self.out_dims = (sample.out.width, sample.out.height);
+        self.fps = sample.fps;
+        self.process_ms = sample.process_ms;
+        self.last_out = Some(sample.out.clone());
+    }
+
+    fn start_probe(&mut self, ctx: &egui::Context) {
+        if self.probing {
+            return;
+        }
+        self.probing = true;
+        let (tx, rx) = mpsc::channel();
+        self.probe_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = camcam_capture::probe();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_probe(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.probe_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                let found = result.accessible;
+                self.probe = result;
+                self.probing = false;
+                if found {
+                    self.set_toast(ctx, "EOS PTP device detected on USB");
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                self.probe_rx = Some(rx);
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.probing = false;
+            }
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        let _ = self.cmd_tx.send(WorkerCmd::Paused(paused));
+    }
+
+    fn set_toast(&mut self, ctx: &egui::Context, message: impl Into<String>) {
+        let expiry = ctx.input(|i| i.time) + 3.4;
+        self.toast = Some((message.into(), expiry));
+    }
+
+    fn persist_tick(&mut self) {
+        if self.cfg != self.sent_cfg {
+            let _ = self.cmd_tx.send(WorkerCmd::Config(self.cfg.clone()));
+            self.sent_cfg = self.cfg.clone();
+        }
+
+        let saved = Saved {
+            config: self.cfg.clone(),
+            compare: self.compare,
+            start_paused: self.start_paused,
+        };
+        let json = serde_json::to_string(&saved).unwrap_or_default();
+        if json != self.saved_json && self.save_deadline.is_none() {
+            self.save_deadline = Some(Instant::now());
+        }
+        if let Some(deadline) = self.save_deadline {
+            if deadline.elapsed() >= Duration::from_millis(450) {
+                if let Some(dir) = self.settings_path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(
+                    &self.settings_path,
+                    serde_json::to_string_pretty(&saved).unwrap_or_default(),
+                );
+                self.saved_json = json;
+                self.save_deadline = None;
+            }
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let bar = ui.max_rect();
+        let drag = ui.interact(bar, Id::new("camcam-title-drag"), Sense::click_and_drag());
+        if drag.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+        if drag.double_clicked() {
+            let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+        }
+
+        ui.horizontal_centered(|ui| {
+            let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            paint_logo(ui.painter(), logo);
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("CamCam").font(theme::bold(15.0)).color(theme::INK));
+            ui.add_space(6.0);
+            theme::chip(ui, "CLEAN ROOM", theme::MUTED, Some(theme::BRAND_PINK));
+            theme::chip(ui, "TEST SOURCE", theme::MUTED, Some(theme::BRAND_YELLOW));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::window_button(ui, Icon::Close, true).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let icon = if maximized { Icon::Restore } else { Icon::Maximize };
+                if theme::window_button(ui, icon, false).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                }
+                if theme::window_button(ui, Icon::Minimize, false).clicked() {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                }
+            });
+        });
+
+        ui.painter().hline(
+            bar.x_range(),
+            bar.bottom() - 0.5,
+            Stroke::new(1.0_f32, theme::BORDER),
+        );
+    }
+
+    fn rail(&mut self, ui: &mut egui::Ui) {
+        theme::section_label(ui, "Workspace");
+        ui.add_space(8.0);
+        for tab in Tab::ALL {
+            if nav_item(ui, tab, self.tab == tab).clicked() {
+                self.tab = tab;
+            }
+            ui.add_space(2.0);
+        }
+
+        ui.add_space(18.0);
+        theme::section_label(ui, "Source");
+        ui.add_space(8.0);
+        self.rail_camera(ui);
+
+        let (status, color) = if self.probing {
+            ("Scanning USB…", theme::AMBER)
+        } else if self.probe.accessible {
+            ("Camera on USB", theme::GREEN)
+        } else {
+            ("Camera absent", theme::AMBER)
+        };
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.label(
+                egui::RichText::new("CamCam 0.1.0 · MIT")
+                    .size(10.0)
+                    .color(theme::MUTED.gamma_multiply(0.8)),
+            );
+            ui.add_space(5.0);
+            ui.label(
+                egui::RichText::new("egui 0.32 · glow")
+                    .size(10.0)
+                    .color(theme::MUTED.gamma_multiply(0.65)),
+            );
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 2.5, color);
+                ui.label(egui::RichText::new(status).size(10.5).color(color));
+            });
+        });
+    }
+
+    fn rail_camera(&self, ui: &mut egui::Ui) {
+        let (detail, color) = if self.probing {
+            ("Scanning USB…", theme::AMBER)
+        } else if self.probe.accessible {
+            ("USB · PTP visible", theme::GREEN)
+        } else {
+            ("Not on USB", theme::AMBER)
+        };
+
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(7), theme::SURFACE_HI);
+                paint_tab_icon(ui.painter(), rect.shrink(7.0), Tab::Camera, theme::INK);
+                ui.add_space(2.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Canon EOS 1300D").size(11.5).color(theme::INK));
+                    ui.label(egui::RichText::new(detail).size(10.0).color(color));
+                });
+            });
+        });
+    }
+
+    fn preview_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Preview").font(theme::bold(21.0)).color(theme::INK));
+                ui.label(
+                    egui::RichText::new("EOS 1300D · simulated live view through the real pipeline")
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if self.paused { "Resume" } else { "Pause" };
+                if theme::primary_button(ui, label).clicked() {
+                    self.set_paused(!self.paused);
+                }
+                if theme::chip_button_active(ui, "Compare", self.compare).clicked() {
+                    self.compare = !self.compare;
+                }
+                let (status, color) = if self.paused {
+                    ("PAUSED", theme::AMBER)
+                } else {
+                    ("LIVE · TEST", theme::GREEN)
+                };
+                theme::chip(ui, status, color, Some(color));
+                theme::chip(
+                    ui,
+                    &format!(
+                        "{}×{} → {}×{}",
+                        self.raw_dims.0, self.raw_dims.1, self.out_dims.0, self.out_dims.1
+                    ),
+                    theme::MUTED,
+                    Some(theme::BRAND_BLUE),
+                );
+            });
+        });
+        ui.add_space(14.0);
+        self.stage(ui);
+        ui.add_space(12.0);
+
+        let width = ((ui.available_width() - 30.0) / 4.0).max(120.0);
+        ui.horizontal(|ui| {
+            theme::metric_card(
+                ui,
+                width,
+                "Frame rate",
+                &format!("{:.0} fps", self.fps),
+                "30 fps ceiling",
+                theme::GREEN,
+            );
+            ui.add_space(10.0);
+            theme::metric_card(
+                ui,
+                width,
+                "Frame time",
+                &format!("{:.0} ms", self.process_ms),
+                "CPU · single thread",
+                theme::BRAND_BLUE,
+            );
+            ui.add_space(10.0);
+            theme::metric_card(
+                ui,
+                width,
+                "Sensor feed",
+                &format!("{}×{}", self.raw_dims.0, self.raw_dims.1),
+                "synthetic 16:9",
+                theme::BRAND_YELLOW,
+            );
+            ui.add_space(10.0);
+            theme::metric_card(
+                ui,
+                width,
+                "Output",
+                &format!("{}×{}", self.out_dims.0, self.out_dims.1),
+                self.mode_label(),
+                theme::BRAND_PINK,
+            );
+        });
+
+        ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new(
+                "The preview is generated at 960 × 540 with grain and motion so the denoiser and upscaler have real work. The EOS PTP feed replaces it once the clean-room transport lands.",
+            )
+            .size(11.0)
+            .color(theme::MUTED.gamma_multiply(0.9)),
+        );
+    }
+
+    fn mode_label(&self) -> &'static str {
+        if !self.cfg.spatial
+            && !self.cfg.temporal
+            && self.cfg.sharpen <= 0.001
+            && self.cfg.upscale == UpscaleMode::Off
+        {
+            "Bypass"
+        } else if self.cfg.upscale == UpscaleMode::Off {
+            "Processed"
+        } else {
+            "Lanczos3"
+        }
+    }
+
+    fn stage(&mut self, ui: &mut egui::Ui) {
+        let width = ui.available_width().min(860.0);
+        let height = width * 9.0 / 16.0;
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let stage_rect = Rect::from_center_size(slot.center(), vec2(width, height));
+        let painter = ui.painter();
+        painter.rect(
+            stage_rect,
+            CornerRadius::same(12),
+            theme::SURFACE,
+            Stroke::new(1.0_f32, theme::BORDER),
+            StrokeKind::Inside,
+        );
+        let image_rect = stage_rect.shrink(1.0);
+
+        match (&self.out_tex, &self.raw_tex) {
+            (Some(out), Some(raw)) => {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(out.id(), image_rect, uv, Color32::WHITE);
+
+                if self.compare {
+                    let split_x = image_rect.left() + image_rect.width() * self.split;
+                    let clip = Rect::from_min_max(image_rect.min, pos2(split_x, image_rect.max.y));
+                    painter
+                        .with_clip_rect(clip.intersect(image_rect))
+                        .image(raw.id(), image_rect, uv, Color32::WHITE);
+                    painter.line_segment(
+                        [pos2(split_x, image_rect.top()), pos2(split_x, image_rect.bottom())],
+                        Stroke::new(1.5_f32, Color32::from_white_alpha(190)),
+                    );
+                    let knob = pos2(split_x, image_rect.center().y);
+                    painter.circle_filled(knob, 11.0, Color32::from_black_alpha(165));
+                    painter.circle_stroke(knob, 11.0, Stroke::new(1.0_f32, Color32::from_white_alpha(120)));
+                    for (from, to) in [
+                        (vec2(-4.0, -2.0), vec2(-1.0, 0.0)),
+                        (vec2(-4.0, 2.0), vec2(-1.0, 0.0)),
+                        (vec2(4.0, -2.0), vec2(1.0, 0.0)),
+                        (vec2(4.0, 2.0), vec2(1.0, 0.0)),
+                    ] {
+                        painter.line_segment([knob + from, knob + to], Stroke::new(1.3_f32, theme::INK));
+                    }
+                }
+
+                if self.paused {
+                    painter.rect_filled(image_rect, CornerRadius::same(0), Color32::from_black_alpha(140));
+                    painter.text(image_rect.center(), Align2::CENTER_CENTER, "PAUSED", theme::bold(20.0), theme::INK);
+                }
+
+                paint_tag(
+                    painter,
+                    pos2(image_rect.left() + 12.0, image_rect.top() + 12.0),
+                    false,
+                    &format!("RAW · {}×{}", self.raw_dims.0, self.raw_dims.1),
+                    theme::BRAND_YELLOW,
+                );
+                paint_tag(
+                    painter,
+                    pos2(image_rect.right() - 12.0, image_rect.top() + 12.0),
+                    true,
+                    &format!(
+                        "{}×{} · {}",
+                        self.out_dims.0,
+                        self.out_dims.1,
+                        self.mode_label()
+                    ),
+                    theme::GREEN,
+                );
+                paint_tag(
+                    painter,
+                    pos2(image_rect.left() + 12.0, image_rect.bottom() - 12.0),
+                    false,
+                    &format!("{:.0} FPS · {:.1} MS", self.fps, self.process_ms),
+                    if self.paused { theme::AMBER } else { theme::GREEN },
+                );
+            }
+            _ => {
+                painter.text(
+                    pos2(image_rect.center().x, image_rect.center().y - 9.0),
+                    Align2::CENTER_CENTER,
+                    "Starting test source…",
+                    theme::bold(15.0),
+                    theme::MUTED,
+                );
+                painter.text(
+                    pos2(image_rect.center().x, image_rect.center().y + 14.0),
+                    Align2::CENTER_CENTER,
+                    "960 × 540 synthetic live view",
+                    FontId::new(11.0, FontFamily::Proportional),
+                    theme::MUTED.gamma_multiply(0.7),
+                );
+            }
+        }
+
+        let drag = ui.interact(stage_rect, Id::new("camcam-stage"), Sense::click_and_drag());
+        if self.compare && (drag.dragged() || drag.clicked()) {
+            if let Some(pointer) = drag.interact_pointer_pos() {
+                self.split = ((pointer.x - image_rect.left()) / image_rect.width()).clamp(0.06, 0.94);
+            }
+        }
+        if self.compare && drag.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+    }
+
+    fn apply_preset(&mut self, index: usize) {
+        self.cfg = match index {
+            0 => PipelineConfig {
+                temporal: false,
+                spatial: false,
+                sharpen: 0.0,
+                upscale: UpscaleMode::Off,
+                ..PipelineConfig::default()
+            },
+            1 => PipelineConfig::default(),
+            _ => PipelineConfig {
+                temporal: true,
+                temporal_strength: 0.75,
+                spatial: true,
+                spatial_strength: 0.62,
+                sharpen: 0.30,
+                upscale: UpscaleMode::Lanczos3,
+                output_width: 1920,
+                test_noise: 0.10,
+            },
+        };
+    }
+
+    fn processing_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        page_header(
+            ui,
+            "Processing",
+            "Real-time CPU stack · every control re-processes the live frame.",
+        );
+
+        let current = preset_of(&self.cfg);
+        ui.horizontal(|ui| {
+            theme::section_label(ui, "Presets");
+            ui.add_space(10.0);
+            for (index, name) in ["Bypass", "Balanced", "Quality"].iter().enumerate() {
+                if theme::chip_button_active(ui, name, current == Some(index)).clicked() {
+                    self.apply_preset(index);
+                }
+            }
+            if current.is_none() {
+                theme::chip(ui, "CUSTOM", theme::MUTED, Some(theme::BRAND_PINK));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::text_button(ui, "Reset").clicked() {
+                    self.cfg = PipelineConfig::default();
+                }
+            });
+        });
+        ui.add_space(14.0);
+
+        let total = ui.available_width();
+        let left = (total * 0.62 - 6.0).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(left, 10.0),
+                Layout::top_down(Align::Min),
+                |ui| self.pipeline_card(ui),
+            );
+            ui.add_space(12.0);
+            ui.allocate_ui_with_layout(
+                vec2((total - left - 12.0).max(240.0), 10.0),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    self.source_card(ui);
+                    ui.add_space(12.0);
+                    self.performance_card(ui);
+                },
+            );
+        });
+    }
+
+    fn pipeline_card(&mut self, ui: &mut egui::Ui) {
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Denoise");
+            ui.add_space(4.0);
+            theme::switch_row(ui, "Temporal accumulation", &mut self.cfg.temporal);
+            slider_row(
+                ui,
+                "Temporal strength",
+                &mut self.cfg.temporal_strength,
+                1.0,
+                self.cfg.temporal,
+            );
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            theme::switch_row(ui, "Edge-aware spatial", &mut self.cfg.spatial);
+            slider_row(
+                ui,
+                "Spatial strength",
+                &mut self.cfg.spatial_strength,
+                1.0,
+                self.cfg.spatial,
+            );
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            theme::section_label(ui, "Detail");
+            ui.add_space(4.0);
+            slider_row(ui, "Unsharp mask", &mut self.cfg.sharpen, 1.0, true);
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            theme::section_label(ui, "Upscaler");
+            ui.add_space(6.0);
+            let current = if self.cfg.upscale == UpscaleMode::Lanczos3 { 1 } else { 0 };
+            if let Some(index) = theme::segmented(ui, &["Off", "Lanczos3"], current) {
+                self.cfg.upscale = if index == 0 {
+                    UpscaleMode::Off
+                } else {
+                    UpscaleMode::Lanczos3
+                };
+            }
+            if self.cfg.upscale == UpscaleMode::Lanczos3 {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Target width").size(12.0).color(theme::INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let current = if self.cfg.output_width >= 2560 {
+                            2
+                        } else if self.cfg.output_width >= 1920 {
+                            1
+                        } else {
+                            0
+                        };
+                        if let Some(index) = theme::segmented(ui, &["1280", "1920", "2560"], current) {
+                            self.cfg.output_width = [1280, 1920, 2560][index];
+                        }
+                    });
+                });
+            } else {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Upscaler off — output matches the sensor feed.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            }
+        });
+    }
+
+    fn source_card(&mut self, ui: &mut egui::Ui) {
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Test source");
+            ui.add_space(4.0);
+            slider_row(ui, "Sensor noise", &mut self.cfg.test_noise, 0.3, true);
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Adds per-pixel grain and a moving scene so the filters are visible. Set to zero when a real feed is connected.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+        });
+    }
+
+    fn performance_card(&self, ui: &mut egui::Ui) {
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Performance");
+            ui.add_space(8.0);
+            theme::key_value(ui, "Frame rate", format!("{:.1} fps", self.fps));
+            theme::key_value(ui, "Frame time", format!("{:.1} ms", self.process_ms));
+            theme::key_value(ui, "Path", "CPU · f32 · single thread");
+            theme::key_value(ui, "Budget", "33.3 ms");
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "GPU (wgpu) and neural upscaling are the next milestone; this build keeps the pipeline pure CPU Rust.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+        });
+    }
+
+    fn camera_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Camera").font(theme::bold(21.0)).color(theme::INK));
+                ui.label(
+                    egui::RichText::new("Clean-room USB PTP transport for the EOS 1300D")
+                        .size(11.5)
+                        .color(theme::MUTED),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.probing {
+                    theme::chip(ui, "SCANNING", theme::AMBER, Some(theme::AMBER));
+                }
+                if theme::secondary_button(ui, "Rescan").clicked() && !self.probing {
+                    self.start_probe(ctx);
+                }
+            });
+        });
+        ui.add_space(16.0);
+
+        let probe = self.probe.clone();
+        let (status_label, status_color) = if probe.accessible {
+            ("USB DETECTED", theme::GREEN)
+        } else {
+            ("NOT FOUND", theme::AMBER)
+        };
+
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::hover());
+                ui.painter().rect_filled(rect, CornerRadius::same(10), theme::SURFACE_HI);
+                paint_tab_icon(ui.painter(), rect.shrink(11.0), Tab::Camera, theme::INK);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Canon EOS 1300D").font(theme::bold(14.0)));
+                        theme::chip(ui, "USB PTP", theme::MUTED, None);
+                    });
+                    ui.label(
+                        egui::RichText::new("APS-C 18 MP · live view target")
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::chip(ui, status_label, status_color, Some(status_color));
+                });
+            });
+            ui.add_space(10.0);
+            theme::divider(ui);
+            ui.add_space(6.0);
+            theme::key_value(ui, "VID / PID", "0x04A9 / 0x32B4");
+            theme::key_value(ui, "Transport", "USB 2.0 · PTP containers");
+            theme::key_value(ui, "Driver", "wpdmtp (untouched)");
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(&probe.detail).size(11.5).color(theme::MUTED));
+            if !probe.devices.is_empty() {
+                ui.add_space(8.0);
+                for device in &probe.devices {
+                    theme::key_value(
+                        ui,
+                        "Interface",
+                        format!("{:04X}:{:04X}", device.vendor, device.product),
+                    );
+                }
+            }
+        });
+
+        ui.add_space(14.0);
+        callout(
+            ui,
+            theme::AMBER,
+            "Driver rebind is deliberate",
+            "The 1300D stays on Windows MTP until CamCam's virtual camera exists. Rebinding to WinUSB now would break the EOS Webcam Utility entry you currently rely on. CamCam will own the switch once the DirectShow source is ready.",
+        );
+        ui.add_space(14.0);
+        self.roadmap_card(ui);
+    }
+
+    fn roadmap_card(&self, ui: &mut egui::Ui) {
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Bring-up roadmap");
+            ui.add_space(8.0);
+            let milestones: [(bool, bool, &str, &str); 5] = [
+                (
+                    true,
+                    false,
+                    "USB probe",
+                    "Enumerates the Canon VID/PID on demand.",
+                ),
+                (
+                    false,
+                    true,
+                    "PTP session + live view",
+                    "OpenSession, Canon vendor opcodes, JPEG pull.",
+                ),
+                (
+                    true,
+                    false,
+                    "Denoise & upscale",
+                    "Temporal + edge-aware spatial, Lanczos3.",
+                ),
+                (
+                    false,
+                    false,
+                    "Virtual camera",
+                    "DirectShow source filter fed by shared memory.",
+                ),
+                (
+                    false,
+                    false,
+                    "Packaging",
+                    "Installer, autostart, tray watchdog.",
+                ),
+            ];
+            for (index, (done, active, title, detail)) in milestones.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                    let center = rect.center();
+                    let ring = if *done {
+                        theme::GREEN
+                    } else if *active {
+                        theme::AMBER
+                    } else {
+                        theme::BORDER
+                    };
+                    ui.painter().circle_stroke(center, 7.5, Stroke::new(1.5_f32, ring));
+                    if *done {
+                        ui.painter().circle_filled(center, 4.0, theme::GREEN);
+                    }
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(*title)
+                                    .size(12.0)
+                                    .color(if *done || *active { theme::INK } else { theme::MUTED }),
+                            );
+                            if *active {
+                                theme::chip(ui, "NEXT", theme::AMBER, Some(theme::AMBER));
+                            }
+                            if *done {
+                                theme::chip(ui, "DONE", theme::GREEN, Some(theme::GREEN));
+                            }
+                        });
+                        ui.label(egui::RichText::new(*detail).size(10.5).color(theme::MUTED));
+                    });
+                });
+                if index < milestones.len() - 1 {
+                    ui.add_space(8.0);
+                }
+            }
+        });
+    }
+
+    fn output_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_header(
+            ui,
+            "Output",
+            "Publish the processed feed to every conferencing app.",
+        );
+
+        ui.columns(2, |cols| {
+            theme::inset_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    theme::section_label(ui, "Virtual camera");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::chip(ui, "NEXT MILESTONE", theme::AMBER, Some(theme::AMBER));
+                    });
+                });
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("DirectShow source filter").font(theme::bold(14.0)));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "A pure-Rust filter that publishes CamCam as a normal camera to Zoom, Teams, Discord and OBS. Frames travel from this process through a shared-memory ring.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+                theme::key_value(ui, "Format", "RGB24 → YUY2/NV12");
+                theme::key_value(ui, "Resolution", "Up to 1920 × 1080");
+                theme::key_value(ui, "Rate", "30 fps");
+                theme::key_value(ui, "Audio", "Not provided");
+                ui.add_space(10.0);
+                theme::primary_button_enabled(ui, "Register virtual camera", false);
+            });
+
+            theme::inset_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, "Snapshot");
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Save the processed frame").font(theme::bold(14.0)));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Writes the full-resolution output to Pictures\\CamCam as PNG, straight from the live pipeline.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(10.0);
+                if theme::primary_button(ui, "Save snapshot").clicked() {
+                    self.take_snapshot(ctx);
+                }
+                if let Some(path) = &self.snapshot {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(path.display().to_string())
+                            .size(10.5)
+                            .color(theme::MUTED),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Pipeline output");
+            ui.add_space(8.0);
+            theme::key_value(ui, "Upscaler", self.mode_label());
+            theme::key_value(ui, "Target", format!("{} px wide", self.cfg.output_width));
+            theme::key_value(
+                ui,
+                "Temporal",
+                if self.cfg.temporal { "on" } else { "off" },
+            );
+            theme::key_value(
+                ui,
+                "Spatial",
+                if self.cfg.spatial { "on" } else { "off" },
+            );
+            theme::key_value(ui, "Sharpen", format!("{:.0}%", self.cfg.sharpen * 100.0));
+        });
+    }
+
+    fn take_snapshot(&mut self, ctx: &egui::Context) {
+        let Some(frame) = self.last_out.clone() else {
+            self.set_toast(ctx, "No processed frame yet");
+            return;
+        };
+        let dir = pictures_dir().join("CamCam");
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.set_toast(ctx, format!("Could not create {}: {error}", dir.display()));
+            return;
+        }
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = dir.join(format!("camcam-{stamp}.png"));
+        match image::save_buffer(
+            &path,
+            &frame.rgb,
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgb8,
+        ) {
+            Ok(()) => {
+                self.snapshot = Some(path.clone());
+                self.set_toast(ctx, format!("Saved {}", path.display()));
+            }
+            Err(error) => self.set_toast(ctx, format!("Snapshot failed: {error}")),
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        page_header(
+            ui,
+            "Settings",
+            "Pipeline defaults, launch behavior and diagnostics.",
+        );
+
+        ui.columns(2, |cols| {
+            theme::inset_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, "Test source");
+                ui.add_space(4.0);
+                slider_row(ui, "Sensor noise", &mut self.cfg.test_noise, 0.3, true);
+                slider_row(ui, "Unsharp mask", &mut self.cfg.sharpen, 1.0, true);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Noise drives the denoiser showcase; sharpening applies after denoise and before scaling.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+            });
+
+            theme::inset_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, "Launch");
+                ui.add_space(4.0);
+                theme::switch_row(ui, "Start paused", &mut self.start_paused);
+                theme::switch_row(ui, "Compare on launch", &mut self.compare);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Saved to %APPDATA%\\CamCam\\settings.json")
+                        .size(10.5)
+                        .color(theme::MUTED),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        ui.columns(2, |cols| {
+            theme::inset_frame().show(&mut cols[0], |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, "Diagnostics");
+                ui.add_space(8.0);
+                theme::key_value(ui, "Renderer", "glow · OpenGL");
+                theme::key_value(ui, "Backend", "egui 0.32 / eframe");
+                theme::key_value(ui, "Output", format!("{}×{}", self.out_dims.0, self.out_dims.1));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::secondary_button(ui, "Copy diagnostics").clicked() {
+                        let text = format!(
+                            "CamCam {} · egui 0.32 glow · {}×{} → {}×{} · {:.1} fps · {:.1} ms",
+                            env!("CARGO_PKG_VERSION"),
+                            self.raw_dims.0,
+                            self.raw_dims.1,
+                            self.out_dims.0,
+                            self.out_dims.1,
+                            self.fps,
+                            self.process_ms
+                        );
+                        ctx.copy_text(text);
+                        self.set_toast(ctx, "Diagnostics copied");
+                    }
+                    if theme::secondary_button(ui, "Open settings folder").clicked() {
+                        if let Some(dir) = self.settings_path.parent() {
+                            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+                        }
+                    }
+                });
+            });
+
+            theme::inset_frame().show(&mut cols[1], |ui| {
+                ui.set_width(ui.available_width());
+                theme::section_label(ui, "About");
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("CamCam 0.1.0").font(theme::bold(14.0)));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Clean-room Rust rewrite of the EOS Webcam Utility. No Canon EDSDK, no Electron, no webview.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                ui.add_space(8.0);
+                theme::key_value(ui, "License", "MIT");
+                theme::key_value(ui, "Crates", "core · pipeline · capture");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if theme::text_button(ui, "Reset all settings").clicked() {
+                        self.cfg = PipelineConfig::default();
+                        self.compare = true;
+                        self.start_paused = false;
+                        self.set_paused(false);
+                        self.set_toast(ctx, "Settings reset");
+                    }
+                });
+            });
+        });
+    }
+
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let Some((text, expiry)) = self.toast.clone() else {
+            return;
+        };
+        if now > expiry {
+            self.toast = None;
+            return;
+        }
+        egui::Area::new(Id::new("camcam-toast"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-18.0, -18.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                theme::popover_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 3.0, theme::GREEN);
+                        ui.label(egui::RichText::new(text).size(11.5).color(theme::INK));
+                    });
+                });
+            });
+    }
+}
+
+impl eframe::App for CamCamApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_worker(ctx);
+        self.poll_probe(ctx);
+        self.shortcuts(ctx);
+
+        egui::TopBottomPanel::top("camcam-title")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin {
+                        left: 14,
+                        right: 6,
+                        top: 0,
+                        bottom: 0,
+                    }),
+            )
+            .exact_height(46.0)
+            .show(ctx, |ui| self.title_bar(ui, ctx));
+
+        egui::SidePanel::left("camcam-rail")
+            .resizable(false)
+            .exact_width(212.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin {
+                        left: 12,
+                        right: 12,
+                        top: 14,
+                        bottom: 14,
+                    }),
+            )
+            .show(ctx, |ui| self.rail(ui));
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin {
+                        left: 24,
+                        right: 24,
+                        top: 18,
+                        bottom: 18,
+                    }),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match self.tab {
+                            Tab::Preview => self.preview_page(ui, ctx),
+                            Tab::Processing => self.processing_page(ui, ctx),
+                            Tab::Camera => self.camera_page(ui, ctx),
+                            Tab::Output => self.output_page(ui, ctx),
+                            Tab::Settings => self.settings_page(ui, ctx),
+                        }
+                    });
+            });
+
+        self.persist_tick();
+        self.toast_overlay(ctx);
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+}
+
+fn spawn_worker(config: PipelineConfig) -> (Sender<WorkerCmd>, Receiver<Sample>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (sample_tx, sample_rx) = mpsc::sync_channel(2);
+
+    std::thread::spawn(move || {
+        let mut processor = Processor::new();
+        let mut cfg = config;
+        let mut paused = false;
+        let mut phase = 0.0f32;
+        let mut last_sent = Instant::now();
+        let mut fps = 0.0f32;
+
+        loop {
+            let mut stop = false;
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(WorkerCmd::Config(next)) => cfg = next,
+                    Ok(WorkerCmd::Paused(next)) => paused = next,
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            if stop {
+                break;
+            }
+            if paused {
+                std::thread::sleep(Duration::from_millis(40));
+                continue;
+            }
+
+            let started = Instant::now();
+            let raw = test_pattern(960, 540, phase, cfg.test_noise);
+            let out = processor.process(&raw, &cfg);
+            let process_ms = started.elapsed().as_secs_f32() * 1000.0;
+            phase += 1.0 / 30.0;
+
+            let now = Instant::now();
+            let elapsed = now.duration_since(last_sent).as_secs_f32();
+            last_sent = now;
+            if elapsed > 0.0 {
+                let instant = 1.0 / elapsed;
+                fps = if fps == 0.0 {
+                    instant
+                } else {
+                    fps * 0.85 + instant * 0.15
+                };
+            }
+
+            let sample = Sample {
+                raw: Arc::new(raw),
+                out: Arc::new(out),
+                fps,
+                process_ms,
+            };
+            match sample_tx.try_send(sample) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => {}
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+
+            let spent = started.elapsed();
+            let budget = Duration::from_millis(33);
+            if spent < budget {
+                std::thread::sleep(budget - spent);
+            }
+        }
+    });
+
+    (cmd_tx, sample_rx)
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("CamCam").join("settings.json")
+    } else {
+        PathBuf::from("camcam-settings.json")
+    }
+}
+
+fn pictures_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        PathBuf::from(profile).join("Pictures")
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+}
+
+fn rgba_bytes(frame: &Frame) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frame.rgb.len() / 3 * 4);
+    for pixel in frame.rgb.chunks_exact(3) {
+        out.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+    }
+    out
+}
+
+fn page_header(ui: &mut egui::Ui, title: &str, caption: &str) {
+    ui.label(egui::RichText::new(title).font(theme::bold(21.0)).color(theme::INK));
+    ui.label(egui::RichText::new(caption).size(11.5).color(theme::MUTED));
+    ui.add_space(16.0);
+}
+
+fn preset_of(cfg: &PipelineConfig) -> Option<usize> {
+    if !cfg.temporal && !cfg.spatial && cfg.sharpen <= 0.001 && cfg.upscale == UpscaleMode::Off {
+        return Some(0);
+    }
+    if cfg.upscale == UpscaleMode::Lanczos3
+        && cfg.output_width == 1920
+        && cfg.temporal
+        && cfg.spatial
+        && (cfg.temporal_strength - 0.55).abs() < 0.015
+        && (cfg.spatial_strength - 0.45).abs() < 0.015
+        && (cfg.sharpen - 0.18).abs() < 0.015
+    {
+        return Some(1);
+    }
+    if cfg.upscale == UpscaleMode::Lanczos3
+        && cfg.output_width == 1920
+        && cfg.temporal
+        && cfg.spatial
+        && (cfg.temporal_strength - 0.75).abs() < 0.015
+        && (cfg.spatial_strength - 0.62).abs() < 0.015
+        && (cfg.sharpen - 0.30).abs() < 0.015
+    {
+        return Some(2);
+    }
+    None
+}
+
+fn slider_row(ui: &mut egui::Ui, label: &str, value: &mut f32, max: f32, enabled: bool) {
+    ui.horizontal(|ui| {
+        let text_color = if enabled {
+            theme::INK
+        } else {
+            theme::MUTED.gamma_multiply(0.6)
+        };
+        ui.label(egui::RichText::new(label).size(12.0).color(text_color));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                egui::RichText::new(format!("{:.0}%", *value * 100.0))
+                    .size(11.0)
+                    .color(if enabled { theme::MUTED } else { text_color }),
+            );
+        });
+    });
+
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), 16.0),
+        if enabled {
+            Sense::click_and_drag()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && (response.dragged() || response.clicked()) {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            *value = ((pointer.x - rect.left()) / rect.width()).clamp(0.0, 1.0) * max;
+        }
+    }
+
+    let painter = ui.painter();
+    let center_y = rect.center().y;
+    let track = Rect::from_min_max(
+        pos2(rect.left(), center_y - 2.0),
+        pos2(rect.right(), center_y + 2.0),
+    );
+    painter.rect_filled(track, CornerRadius::same(2), theme::SURFACE_HI);
+    let ratio = (*value / max).clamp(0.0, 1.0);
+    let x = track.left() + track.width() * ratio;
+    if enabled {
+        painter.rect_filled(
+            Rect::from_min_max(track.min, pos2(x, track.max.y)),
+            CornerRadius::same(2),
+            theme::ACCENT,
+        );
+        painter.circle_filled(pos2(x, center_y), 6.0, theme::INK);
+    } else {
+        painter.circle_filled(pos2(x, center_y), 5.0, theme::MUTED.gamma_multiply(0.5));
+    }
+}
+
+fn nav_item(ui: &mut egui::Ui, tab: Tab, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, CornerRadius::same(7), theme::SURFACE_HI);
+        let pill = Rect::from_center_size(pos2(rect.left() + 2.0, rect.center().y), vec2(2.5, 16.0));
+        painter.rect_filled(pill, CornerRadius::same(2), theme::BRAND_PINK);
+    } else if hovered {
+        painter.rect_filled(rect, CornerRadius::same(7), Color32::from_white_alpha(8));
+    }
+    let color = if active || hovered {
+        theme::INK
+    } else {
+        theme::MUTED
+    };
+    paint_tab_icon(
+        ui.painter(),
+        Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), Vec2::splat(16.0)),
+        tab,
+        color,
+    );
+    ui.painter().text(
+        pos2(rect.left() + 38.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        tab.label(),
+        FontId::new(12.5, FontFamily::Proportional),
+        color,
+    );
+    response
+}
+
+fn paint_tab_icon(painter: &egui::Painter, rect: Rect, tab: Tab, color: Color32) {
+    let center = rect.center();
+    let unit = rect.width() / 16.0;
+    let stroke = Stroke::new(1.4_f32, color);
+
+    match tab {
+        Tab::Preview => {
+            let screen = Rect::from_center_size(
+                center + vec2(0.0, -1.0 * unit),
+                vec2(13.0 * unit, 8.5 * unit),
+            );
+            painter.rect_stroke(
+                screen,
+                CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - 1.8 * unit, screen.bottom() + 1.2 * unit),
+                    pos2(center.x + 1.8 * unit, screen.bottom() + 1.2 * unit),
+                ],
+                stroke,
+            );
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(center.x - 1.6 * unit, center.y - 3.6 * unit),
+                    pos2(center.x + 2.2 * unit, center.y - 1.2 * unit),
+                    pos2(center.x - 1.6 * unit, center.y + 1.2 * unit),
+                ],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Tab::Processing => {
+            for (offset_y, knob_x) in [(-5.0f32, 3.0f32), (0.0, -3.0), (5.0, 1.5)] {
+                let y = center.y + offset_y * unit;
+                painter.line_segment(
+                    [pos2(center.x - 6.0 * unit, y), pos2(center.x + 6.0 * unit, y)],
+                    stroke,
+                );
+                painter.circle_filled(pos2(center.x + knob_x * unit, y), 1.8 * unit, color);
+            }
+        }
+        Tab::Camera => {
+            let body = Rect::from_center_size(
+                center + vec2(0.0, 1.2 * unit),
+                vec2(13.0 * unit, 9.0 * unit),
+            );
+            painter.rect_stroke(body, CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.rect_stroke(
+                Rect::from_min_size(
+                    pos2(body.left() + 1.6 * unit, body.top() - 2.0 * unit),
+                    vec2(4.0 * unit, 2.4 * unit),
+                ),
+                CornerRadius::same(1),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.circle_stroke(center + vec2(0.0, 1.2 * unit), 2.8 * unit, stroke);
+        }
+        Tab::Output => {
+            let dot = center + vec2(0.0, 3.0 * unit);
+            painter.circle_filled(dot, 1.4 * unit, color);
+            for radius in [3.4f32, 6.0] {
+                let mut points = Vec::new();
+                for step in 0..=10 {
+                    let t = step as f32 / 10.0;
+                    let angle = (205.0 + t * 130.0f32).to_radians();
+                    points.push(pos2(
+                        dot.x + radius * unit * angle.cos(),
+                        dot.y + radius * unit * angle.sin(),
+                    ));
+                }
+                painter.add(egui::Shape::line(points, Stroke::new(1.3_f32, color)));
+            }
+        }
+        Tab::Settings => theme::paint_icon(painter, rect, Icon::Gear, color),
+    }
+}
+
+fn paint_logo(painter: &egui::Painter, rect: Rect) {
+    let center = rect.center();
+    let radius = rect.width() * 0.42;
+    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, theme::BRAND_PINK));
+    painter.circle_filled(center, radius * 0.42, theme::BRAND_BLUE);
+    painter.circle_filled(
+        center + vec2(-radius * 0.42, -radius * 0.42),
+        radius * 0.12,
+        Color32::from_white_alpha(220),
+    );
+}
+
+fn paint_tag(painter: &egui::Painter, anchor: egui::Pos2, right: bool, text: &str, dot: Color32) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(10.0, FontFamily::Proportional),
+        theme::INK,
+    );
+    let size = vec2(galley.size().x + 30.0, 22.0);
+    let min = if right {
+        pos2(anchor.x - size.x, anchor.y)
+    } else {
+        anchor
+    };
+    let rect = Rect::from_min_size(min, size);
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        theme::SURFACE,
+        Stroke::new(1.0_f32, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 2.5, dot);
+    painter.galley(
+        pos2(rect.left() + 19.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        theme::INK,
+    );
+}
+
+fn callout(ui: &mut egui::Ui, accent: Color32, title: &str, body: &str) {
+    theme::inset_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            ui.painter().circle_filled(rect.center(), 3.5, accent);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new(title).font(theme::bold(12.0)).color(theme::INK));
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new(body).size(11.0).color(theme::MUTED));
+            });
+        });
+    });
+}

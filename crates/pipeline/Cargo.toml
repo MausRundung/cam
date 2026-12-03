@@ -1,0 +1,9 @@
+[package]
+name = "camcam-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+camcam-core.workspace = true
+rayon.workspace = true

@@ -4,6 +4,7 @@
 
 mod app;
 mod theme;
+mod vcam;
 
 use std::sync::Arc;
 

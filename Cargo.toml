@@ -4,6 +4,8 @@ members = [
   "crates/core",
   "crates/pipeline",
   "crates/capture",
+  "crates/vcam-shm",
+  "crates/vcam-dshow",
   "apps/camcam",
 ]
 
@@ -17,6 +19,10 @@ license = "MIT"
 camcam-core = { path = "crates/core" }
 camcam-pipeline = { path = "crates/pipeline" }
 camcam-capture = { path = "crates/capture" }
+camcam-vcam-shm = { path = "crates/vcam-shm" }
+camcam-vcam-dshow = { path = "crates/vcam-dshow" }
+windows = "0.62.2"
+windows-core = "0.62"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

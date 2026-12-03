@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use camcam_core::{Frame, PipelineConfig, UpscaleMode};
@@ -11,6 +11,7 @@ use egui::{
 };
 
 use crate::theme::{self, Icon};
+use crate::vcam;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -44,6 +45,7 @@ impl Tab {
 enum WorkerCmd {
     Config(PipelineConfig),
     Paused(bool),
+    Publish(bool),
 }
 
 struct Sample {
@@ -59,6 +61,7 @@ struct Saved {
     config: PipelineConfig,
     compare: bool,
     start_paused: bool,
+    publish: bool,
 }
 
 impl Default for Saved {
@@ -67,6 +70,7 @@ impl Default for Saved {
             config: PipelineConfig::default(),
             compare: true,
             start_paused: false,
+            publish: false,
         }
     }
 }
@@ -88,6 +92,12 @@ pub struct CamCamApp {
     compare: bool,
     split: f32,
     start_paused: bool,
+    publish: bool,
+    registered: bool,
+    dll_available: bool,
+    vcam_ready: bool,
+    vcam_error: Option<String>,
+    vcam_hint: Option<String>,
     probe: camcam_capture::ProbeResult,
     probing: bool,
     probe_rx: Option<Receiver<camcam_capture::ProbeResult>>,
@@ -108,9 +118,19 @@ impl CamCamApp {
             .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
             .unwrap_or_default();
 
-        let (cmd_tx, samples) = spawn_worker(saved.config.clone());
+        let registered = vcam::is_registered();
+        let (sink, vcam_error) = match vcam::Output::open() {
+            Ok(output) => (Some(Arc::new(Mutex::new(output))), None),
+            Err(error) => (None, Some(error)),
+        };
+        let vcam_ready = sink.is_some();
+        let publish = saved.publish && registered;
+        let (cmd_tx, samples) = spawn_worker(saved.config.clone(), sink);
         if saved.start_paused {
             let _ = cmd_tx.send(WorkerCmd::Paused(true));
+        }
+        if publish {
+            let _ = cmd_tx.send(WorkerCmd::Publish(true));
         }
 
         let mut app = Self {
@@ -130,6 +150,12 @@ impl CamCamApp {
             compare: saved.compare,
             split: 0.5,
             start_paused: saved.start_paused,
+            publish,
+            registered,
+            dll_available: vcam::dll_available(),
+            vcam_ready,
+            vcam_error,
+            vcam_hint: None,
             probe: camcam_capture::ProbeResult::default(),
             probing: false,
             probe_rx: None,
@@ -255,6 +281,7 @@ impl CamCamApp {
             config: self.cfg.clone(),
             compare: self.compare,
             start_paused: self.start_paused,
+            publish: self.publish,
         };
         let json = serde_json::to_string(&saved).unwrap_or_default();
         if json != self.saved_json && self.save_deadline.is_none() {
@@ -938,32 +965,120 @@ impl CamCamApp {
             "Publish the processed feed to every conferencing app.",
         );
 
+        let (status, status_color) = if !self.dll_available {
+            ("FILTER DLL MISSING", theme::RED)
+        } else if self.registered {
+            ("REGISTERED", theme::GREEN)
+        } else {
+            ("NOT REGISTERED", theme::AMBER)
+        };
+
         ui.columns(2, |cols| {
             theme::inset_frame().show(&mut cols[0], |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     theme::section_label(ui, "Virtual camera");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        theme::chip(ui, "NEXT MILESTONE", theme::AMBER, Some(theme::AMBER));
+                        theme::chip(ui, status, status_color, Some(status_color));
                     });
                 });
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("DirectShow source filter").font(theme::bold(14.0)));
+                ui.label(
+                    egui::RichText::new("CamCam Virtual Camera").font(theme::bold(14.0)),
+                );
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "A pure-Rust filter that publishes CamCam as a normal camera to Zoom, Teams, Discord and OBS. Frames travel from this process through a shared-memory ring.",
+                        "A pure-Rust DirectShow source filter. Video apps list it as a normal camera; frames arrive over shared memory from this pipeline.",
                     )
                     .size(11.0)
                     .color(theme::MUTED),
                 );
                 ui.add_space(10.0);
-                theme::key_value(ui, "Format", "RGB24 → YUY2/NV12");
+                theme::key_value(ui, "Format", "NV12 · YUY2 · I420");
                 theme::key_value(ui, "Resolution", "Up to 1920 × 1080");
                 theme::key_value(ui, "Rate", "30 fps");
                 theme::key_value(ui, "Audio", "Not provided");
                 ui.add_space(10.0);
-                theme::primary_button_enabled(ui, "Register virtual camera", false);
+                theme::divider(ui);
+                ui.add_space(6.0);
+
+                if self.vcam_ready {
+                    let before = self.publish;
+                    theme::switch_row(ui, "Publish processed frames", &mut self.publish);
+                    if self.publish != before {
+                        let _ = self.cmd_tx.send(WorkerCmd::Publish(self.publish));
+                    }
+                } else if let Some(error) = &self.vcam_error {
+                    ui.label(
+                        egui::RichText::new(format!("Shared memory unavailable: {error}"))
+                            .size(10.5)
+                            .color(theme::RED),
+                    );
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if self.registered {
+                        if theme::secondary_button(ui, "Unregister camera").clicked() {
+                            match vcam::unregister() {
+                                Ok(()) => {
+                                    self.registered = false;
+                                    self.publish = false;
+                                    self.vcam_hint = None;
+                                    let _ = self.cmd_tx.send(WorkerCmd::Publish(false));
+                                    self.set_toast(ctx, "CamCam Virtual Camera unregistered");
+                                }
+                                Err(error) => {
+                                    self.set_toast(ctx, format!("Unregister failed: {error}"))
+                                }
+                            }
+                        }
+                    } else if theme::primary_button_enabled(
+                        ui,
+                        "Register camera",
+                        self.dll_available,
+                    )
+                    .clicked()
+                    {
+                        match vcam::register() {
+                            Ok(hint) => {
+                                self.registered = true;
+                                self.dll_available = true;
+                                self.publish = true;
+                                self.vcam_hint = hint;
+                                let _ = self.cmd_tx.send(WorkerCmd::Publish(true));
+                                self.set_toast(ctx, "Registered CamCam Virtual Camera");
+                            }
+                            Err(error) => {
+                                self.set_toast(ctx, format!("Registration failed: {error}"))
+                            }
+                        }
+                    }
+                });
+
+                if !self.dll_available {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Build the filter first: cargo build --release -p camcam-vcam-dshow, then restart CamCam.",
+                        )
+                        .size(10.5)
+                        .color(theme::MUTED),
+                    );
+                }
+                if let Some(hint) = &self.vcam_hint {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(hint).size(10.5).color(theme::AMBER));
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Pick “CamCam Virtual Camera” in your video app. Apps that were open before registration need a restart.",
+                    )
+                    .size(10.5)
+                    .color(theme::MUTED),
+                );
             });
 
             theme::inset_frame().show(&mut cols[1], |ui| {
@@ -1238,7 +1353,10 @@ impl eframe::App for CamCamApp {
     }
 }
 
-fn spawn_worker(config: PipelineConfig) -> (Sender<WorkerCmd>, Receiver<Sample>) {
+fn spawn_worker(
+    config: PipelineConfig,
+    vcam: Option<Arc<Mutex<vcam::Output>>>,
+) -> (Sender<WorkerCmd>, Receiver<Sample>) {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (sample_tx, sample_rx) = mpsc::sync_channel(2);
 
@@ -1246,6 +1364,7 @@ fn spawn_worker(config: PipelineConfig) -> (Sender<WorkerCmd>, Receiver<Sample>)
         let mut processor = Processor::new();
         let mut cfg = config;
         let mut paused = false;
+        let mut publish = false;
         let mut phase = 0.0f32;
         let mut last_sent = Instant::now();
         let mut fps = 0.0f32;
@@ -1256,6 +1375,16 @@ fn spawn_worker(config: PipelineConfig) -> (Sender<WorkerCmd>, Receiver<Sample>)
                 match cmd_rx.try_recv() {
                     Ok(WorkerCmd::Config(next)) => cfg = next,
                     Ok(WorkerCmd::Paused(next)) => paused = next,
+                    Ok(WorkerCmd::Publish(next)) => {
+                        publish = next;
+                        if !next {
+                            if let Some(sink) = &vcam {
+                                if let Ok(sink) = sink.lock() {
+                                    sink.stop();
+                                }
+                            }
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
                         stop = true;
@@ -1275,6 +1404,13 @@ fn spawn_worker(config: PipelineConfig) -> (Sender<WorkerCmd>, Receiver<Sample>)
             let raw = test_pattern(960, 540, phase, cfg.test_noise);
             let out = processor.process(&raw, &cfg);
             let process_ms = started.elapsed().as_secs_f32() * 1000.0;
+            if publish {
+                if let Some(sink) = &vcam {
+                    if let Ok(mut sink) = sink.lock() {
+                        sink.publish(&out);
+                    }
+                }
+            }
             phase += 1.0 / 30.0;
 
             let now = Instant::now();

@@ -595,15 +595,6 @@ impl CamCamApp {
             ui.add(egui::Image::new((self.logo_tex.id(), Vec2::splat(26.0))));
             ui.add_space(2.0);
             ui.label(egui::RichText::new("Cam | JD").font(theme::bold(15.0)).color(theme::INK));
-            ui.add_space(6.0);
-            theme::chip(ui, "CLEAN ROOM", theme::MUTED, Some(theme::BRAND_PINK));
-            let (source_chip, source_color) = match self.feed {
-                FeedState::Live => ("LIVE SOURCE", theme::GREEN),
-                FeedState::Connecting => ("CONNECTING", theme::AMBER),
-                FeedState::Error(_) => ("FEED OFFLINE", theme::AMBER),
-                FeedState::Idle => ("SOURCE IDLE", theme::MUTED),
-            };
-            theme::chip(ui, source_chip, theme::MUTED, Some(source_color));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::window_button(ui, Icon::Close, true).clicked() {
@@ -660,12 +651,6 @@ impl CamCamApp {
                 egui::RichText::new("Cam | JD 0.1.0 · MIT")
                     .size(10.0)
                     .color(theme::MUTED.gamma_multiply(0.8)),
-            );
-            ui.add_space(5.0);
-            ui.label(
-                egui::RichText::new("egui 0.32 · glow")
-                    .size(10.0)
-                    .color(theme::MUTED.gamma_multiply(0.65)),
             );
             ui.add_space(10.0);
             theme::divider(ui);

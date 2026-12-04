@@ -647,7 +647,24 @@ impl CamCamApp {
         });
     }
 
-    fn rail_camera(&self, ui: &mut egui::Ui) {
+    /// Small rotating arc; keeps its 10 px line so the source card stays compact.
+fn paint_spinner(ui: &egui::Ui, rect: Rect, color: Color32) {
+    use std::f32::consts::TAU;
+
+    let angle = (ui.input(|i| i.time) as f32 * 4.0) % TAU;
+    let radius = rect.width() * 0.38;
+    let mut points = Vec::with_capacity(13);
+    for step in 0..=12 {
+        let sweep = angle + step as f32 / 12.0 * TAU * 0.72;
+        points.push(rect.center() + vec2(sweep.cos(), sweep.sin()) * radius);
+    }
+    ui.painter()
+        .add(egui::Shape::line(points, Stroke::new(1.4_f32, color)));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(40));
+}
+
+fn rail_camera(&self, ui: &mut egui::Ui) {
         let searching = !self.probe.accessible;
         let (detail, color) = if searching {
             ("Searching", theme::AMBER)
@@ -664,12 +681,26 @@ impl CamCamApp {
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new("Canon EOS 1300D").size(11.5).color(theme::INK));
-                    ui.horizontal(|ui| {
-                        if searching {
-                            ui.add(egui::Spinner::new().size(10.0).color(color));
-                        }
+                    if searching {
+                        let (row, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 14.0),
+                            Sense::hover(),
+                        );
+                        let spin = Rect::from_center_size(
+                            pos2(row.left() + 5.0, row.center().y),
+                            Vec2::splat(10.0),
+                        );
+                        Self::paint_spinner(ui, spin, color);
+                        ui.painter().text(
+                            pos2(row.left() + 14.0, row.center().y),
+                            Align2::LEFT_CENTER,
+                            detail,
+                            FontId::new(10.0, FontFamily::Proportional),
+                            color,
+                        );
+                    } else {
                         ui.label(egui::RichText::new(detail).size(10.0).color(color));
-                    });
+                    }
                 });
             });
         });

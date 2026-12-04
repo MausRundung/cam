@@ -709,26 +709,6 @@ impl CamCamApp {
                         if theme::action_button(ui, "Compare", false, self.compare).clicked() {
                             self.compare = !self.compare;
                         }
-                        let (status, color) = if self.paused {
-                            ("PAUSED", theme::AMBER)
-                        } else {
-                            match self.feed {
-                                FeedState::Live => ("LIVE · EOS", theme::GREEN),
-                                FeedState::Connecting => ("CONNECTING", theme::AMBER),
-                                FeedState::Error(_) => ("NO FEED", theme::AMBER),
-                                FeedState::Idle => ("IDLE", theme::MUTED),
-                            }
-                        };
-                        theme::chip(ui, status, color, Some(color));
-                        theme::chip(
-                            ui,
-                            &format!(
-                                "{}×{} → {}×{}",
-                                self.raw_dims.0, self.raw_dims.1, self.out_dims.0, self.out_dims.1
-                            ),
-                            theme::MUTED,
-                            Some(theme::BRAND_BLUE),
-                        );
                     });
                 });
                 ui.add_space(10.0);

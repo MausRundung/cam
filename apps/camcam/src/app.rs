@@ -687,9 +687,10 @@ impl CamCamApp {
         });
     }
 
-    fn preview_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+    fn preview_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let available = ui.available_width();
-        let column = available.min(860.0);
+        let max_stage_height = (ctx.available_rect().height() - 180.0).max(180.0);
+        let column = available.min(max_stage_height * 16.0 / 9.0);
         ui.horizontal(|ui| {
             ui.add_space((available - column).max(0.0) / 2.0);
             ui.vertical(|ui| {
@@ -730,9 +731,9 @@ impl CamCamApp {
                         );
                     });
                 });
-                ui.add_space(14.0);
-                self.stage(ui);
-                ui.add_space(12.0);
+                ui.add_space(10.0);
+                self.stage(ui, max_stage_height);
+                ui.add_space(10.0);
 
                 let width = ((ui.available_width() - 30.0) / 4.0).max(120.0);
                 ui.horizontal(|ui| {
@@ -800,8 +801,8 @@ impl CamCamApp {
         }
     }
 
-    fn stage(&mut self, ui: &mut egui::Ui) {
-        let width = ui.available_width().min(860.0);
+    fn stage(&mut self, ui: &mut egui::Ui, max_height: f32) {
+        let width = ui.available_width().min(max_height * 16.0 / 9.0);
         let height = width * 9.0 / 16.0;
         let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let stage_rect = Rect::from_center_size(slot.center(), vec2(width, height));
@@ -2029,10 +2030,10 @@ impl eframe::App for CamCamApp {
                 egui::Frame::new()
                     .fill(theme::BG)
                     .inner_margin(Margin {
-                        left: 24,
-                        right: 24,
-                        top: 18,
-                        bottom: 18,
+                        left: 16,
+                        right: 16,
+                        top: 14,
+                        bottom: 14,
                     }),
             )
             .show(ctx, |ui| {

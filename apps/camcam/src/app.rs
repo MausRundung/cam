@@ -688,91 +688,103 @@ impl CamCamApp {
     }
 
     fn preview_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let available = ui.available_width();
+        let column = available.min(860.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Preview").font(theme::bold(21.0)).color(theme::INK));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.paused { "Resume" } else { "Pause" };
-                if theme::primary_button(ui, label).clicked() {
-                    self.set_paused(!self.paused);
-                }
-                if theme::chip_button_active(ui, "Compare", self.compare).clicked() {
-                    self.compare = !self.compare;
-                }
-                let (status, color) = if self.paused {
-                    ("PAUSED", theme::AMBER)
-                } else {
-                    match self.feed {
-                        FeedState::Live => ("LIVE · EOS", theme::GREEN),
-                        FeedState::Connecting => ("CONNECTING", theme::AMBER),
-                        FeedState::Error(_) => ("NO FEED", theme::AMBER),
-                        FeedState::Idle => ("IDLE", theme::MUTED),
-                    }
-                };
-                theme::chip(ui, status, color, Some(color));
-                theme::chip(
-                    ui,
-                    &format!(
-                        "{}×{} → {}×{}",
-                        self.raw_dims.0, self.raw_dims.1, self.out_dims.0, self.out_dims.1
-                    ),
-                    theme::MUTED,
-                    Some(theme::BRAND_BLUE),
-                );
+            ui.add_space((available - column).max(0.0) / 2.0);
+            ui.vertical(|ui| {
+                ui.set_width(column);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Preview")
+                            .font(theme::bold(21.0))
+                            .color(theme::INK),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if self.paused { "Resume" } else { "Pause" };
+                        if theme::primary_button(ui, label).clicked() {
+                            self.set_paused(!self.paused);
+                        }
+                        if theme::chip_button_active(ui, "Compare", self.compare).clicked() {
+                            self.compare = !self.compare;
+                        }
+                        let (status, color) = if self.paused {
+                            ("PAUSED", theme::AMBER)
+                        } else {
+                            match self.feed {
+                                FeedState::Live => ("LIVE · EOS", theme::GREEN),
+                                FeedState::Connecting => ("CONNECTING", theme::AMBER),
+                                FeedState::Error(_) => ("NO FEED", theme::AMBER),
+                                FeedState::Idle => ("IDLE", theme::MUTED),
+                            }
+                        };
+                        theme::chip(ui, status, color, Some(color));
+                        theme::chip(
+                            ui,
+                            &format!(
+                                "{}×{} → {}×{}",
+                                self.raw_dims.0, self.raw_dims.1, self.out_dims.0, self.out_dims.1
+                            ),
+                            theme::MUTED,
+                            Some(theme::BRAND_BLUE),
+                        );
+                    });
+                });
+                ui.add_space(14.0);
+                self.stage(ui);
+                ui.add_space(12.0);
+
+                let width = ((ui.available_width() - 30.0) / 4.0).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    theme::metric_card(
+                        ui,
+                        width,
+                        "Frame rate",
+                        &format!("{:.0} fps", self.fps),
+                        "30 fps ceiling",
+                        theme::GREEN,
+                    );
+                    ui.add_space(10.0);
+                    let breakdown = format!(
+                        "USB {:.0} · decode {:.0} · pipe {:.0} ms",
+                        self.capture_ms, self.decode_ms, self.process_ms
+                    );
+                    theme::metric_card(
+                        ui,
+                        width,
+                        "Frame time",
+                        &format!("{:.0} ms", self.frame_ms()),
+                        &breakdown,
+                        theme::BRAND_BLUE,
+                    );
+                    ui.add_space(10.0);
+                    theme::metric_card(
+                        ui,
+                        width,
+                        "Sensor feed",
+                        &format!("{}×{}", self.raw_dims.0, self.raw_dims.1),
+                        match self.feed {
+                            FeedState::Live => "EOS live view",
+                            FeedState::Connecting => "connecting",
+                            FeedState::Error(_) => "no feed",
+                            FeedState::Idle => "idle",
+                        },
+                        theme::BRAND_YELLOW,
+                    );
+                    ui.add_space(10.0);
+                    theme::metric_card(
+                        ui,
+                        width,
+                        "Output",
+                        &format!("{}×{}", self.out_dims.0, self.out_dims.1),
+                        self.mode_label(),
+                        theme::BRAND_PINK,
+                    );
+                });
             });
         });
-        ui.add_space(14.0);
-        self.stage(ui);
-        ui.add_space(12.0);
-
-        let width = ((ui.available_width() - 30.0) / 4.0).max(120.0);
-        ui.horizontal(|ui| {
-            theme::metric_card(
-                ui,
-                width,
-                "Frame rate",
-                &format!("{:.0} fps", self.fps),
-                "30 fps ceiling",
-                theme::GREEN,
-            );
-            ui.add_space(10.0);
-            let breakdown = format!(
-                "USB {:.0} · decode {:.0} · pipe {:.0} ms",
-                self.capture_ms, self.decode_ms, self.process_ms
-            );
-            theme::metric_card(
-                ui,
-                width,
-                "Frame time",
-                &format!("{:.0} ms", self.frame_ms()),
-                &breakdown,
-                theme::BRAND_BLUE,
-            );
-            ui.add_space(10.0);
-            theme::metric_card(
-                ui,
-                width,
-                "Sensor feed",
-                &format!("{}×{}", self.raw_dims.0, self.raw_dims.1),
-                match self.feed {
-                    FeedState::Live => "EOS live view",
-                    FeedState::Connecting => "connecting",
-                    FeedState::Error(_) => "no feed",
-                    FeedState::Idle => "idle",
-                },
-                theme::BRAND_YELLOW,
-            );
-            ui.add_space(10.0);
-            theme::metric_card(
-                ui,
-                width,
-                "Output",
-                &format!("{}×{}", self.out_dims.0, self.out_dims.1),
-                self.mode_label(),
-                theme::BRAND_PINK,
-            );
-        });
-
-        }
+    }
 
     fn mode_label(&self) -> &'static str {
         if !self.cfg.spatial

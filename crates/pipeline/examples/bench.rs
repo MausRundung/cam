@@ -7,12 +7,12 @@ fn run(name: &str, cfg: PipelineConfig) {
     let raw = test_pattern(960, 540, 0.0, 0.1);
     let mut processor = Processor::new();
     for _ in 0..5 {
-        processor.process(&raw, &cfg);
+        processor.process(&raw, &cfg, None);
     }
     let started = Instant::now();
     let frames = 60;
     for _ in 0..frames {
-        processor.process(&raw, &cfg);
+        processor.process(&raw, &cfg, None);
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0 / frames as f64;
     println!("{name:34} {ms:7.2} ms/frame");

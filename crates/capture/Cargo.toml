@@ -15,6 +15,8 @@ path = "src/bin/canon_live.rs"
 [dependencies]
 camcam-core.workspace = true
 nusb.workspace = true
+serde.workspace = true
+windows-capture = "1.5"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Devices_PortableDevices",
@@ -23,3 +25,6 @@ windows = { workspace = true, features = [
     "Win32_System_Registry",
     "Win32_System_Variant",
 ] }
+
+[dev-dependencies]
+image.workspace = true

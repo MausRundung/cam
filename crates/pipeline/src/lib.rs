@@ -1,6 +1,8 @@
 use std::f32::consts::PI;
 
-use camcam_core::{Frame, PipelineConfig, UpscaleMode};
+use camcam_core::{
+    ComposeConfig, ComposeCorner, Frame, OverlayFrame, PipelineConfig, UpscaleMode,
+};
 use rayon::prelude::*;
 
 const LANCZOS_Q: i32 = 14;
@@ -33,7 +35,12 @@ impl Processor {
         }
     }
 
-    pub fn process(&mut self, input: &Frame, cfg: &PipelineConfig) -> Frame {
+    pub fn process(
+        &mut self,
+        input: &Frame,
+        cfg: &PipelineConfig,
+        compose: Option<(&OverlayFrame<'_>, ComposeConfig)>,
+    ) -> Frame {
         let mut current = if cfg.spatial && cfg.spatial_strength > 0.001 {
             spatial_denoise(input, cfg.spatial_strength, &mut self.spatial_lut)
         } else {
@@ -55,7 +62,7 @@ impl Processor {
             current = sharpen(&current, cfg.sharpen);
         }
 
-        match cfg.upscale {
+        let out = match cfg.upscale {
             UpscaleMode::Off => current,
             UpscaleMode::Lanczos3 => {
                 let width = cfg.output_width.max(64);
@@ -74,8 +81,158 @@ impl Processor {
                     )
                 }
             }
+        };
+        let out = if cfg.flip_horizontal || cfg.flip_vertical {
+            flip(&out, cfg.flip_horizontal, cfg.flip_vertical)
+        } else {
+            out
+        };
+        match compose {
+            Some((base, settings)) => composite(&out, base, &settings),
+            None => out,
         }
     }
+}
+
+fn flip(frame: &Frame, horizontal: bool, vertical: bool) -> Frame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let row_len = w * 3;
+    let mut out = vec![0u8; frame.rgb.len()];
+    out.par_chunks_mut(row_len).enumerate().for_each(|(y, row)| {
+        let source_y = if vertical { h - 1 - y } else { y };
+        let source = &frame.rgb[source_y * row_len..source_y * row_len + row_len];
+        if horizontal {
+            for x in 0..w {
+                let source_x = (w - 1 - x) * 3;
+                row[x * 3..x * 3 + 3].copy_from_slice(&source[source_x..source_x + 3]);
+            }
+        } else {
+            row.copy_from_slice(source);
+        }
+    });
+    Frame {
+        width: frame.width,
+        height: frame.height,
+        rgb: out,
+    }
+}
+
+fn composite(camera: &Frame, base: &OverlayFrame<'_>, cfg: &ComposeConfig) -> Frame {
+    let w = camera.width as usize;
+    let h = camera.height as usize;
+    let bw = base.width as usize;
+    let bh = base.height as usize;
+
+    let scale = (w as f32 / bw.max(1) as f32).min(h as f32 / bh.max(1) as f32);
+    let draw_w = (bw as f32 * scale).max(1.0);
+    let draw_h = (bh as f32 * scale).max(1.0);
+    let base_x = (w as f32 - draw_w) * 0.5;
+    let base_y = (h as f32 - draw_h) * 0.5;
+
+    let inset = cfg.inset.clamp(0.12, 0.5);
+    let inset_w = (w as f32 * inset).round().max(64.0);
+    let inset_h = (inset_w * h as f32 / w as f32).round().max(36.0);
+    let margin = (w as f32 * 0.022).round().max(6.0);
+    let (inset_x, inset_y) = match cfg.corner {
+        ComposeCorner::TopLeft => (margin, margin),
+        ComposeCorner::TopRight => (w as f32 - inset_w - margin, margin),
+        ComposeCorner::BottomLeft => (margin, h as f32 - inset_h - margin),
+        ComposeCorner::BottomRight => (
+            w as f32 - inset_w - margin,
+            h as f32 - inset_h - margin,
+        ),
+    };
+    let radius = (w as f32 / 95.0).max(8.0);
+    let border = (w as f32 / 600.0).max(1.5);
+    let center_x = inset_x + inset_w * 0.5;
+    let center_y = inset_y + inset_h * 0.5;
+
+    let background = [0x0Eu8, 0x0E, 0x10];
+    let border_rgb = [0x36u8, 0x36, 0x3D];
+
+    let mut out = Frame::new(camera.width, camera.height);
+    out.rgb
+        .par_chunks_mut(w * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            for x in 0..w {
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let mut color = background;
+
+                let in_base = px >= base_x
+                    && py >= base_y
+                    && px < base_x + draw_w
+                    && py < base_y + draw_h;
+                if in_base {
+                    let u = (px - base_x) / draw_w;
+                    let v = (py - base_y) / draw_h;
+                    color = sample_rgba(base.rgba, bw, bh, u, v);
+                }
+
+                let qx = (px - center_x).abs() - (inset_w * 0.5 - radius);
+                let qy = (py - center_y).abs() - (inset_h * 0.5 - radius);
+                let distance = qx.max(0.0).hypot(qy.max(0.0)) - radius;
+                if distance <= 0.0 {
+                    let u = (px - inset_x) / inset_w;
+                    let v = (py - inset_y) / inset_h;
+                    color = sample_rgb(&camera.rgb, w, h, u, v);
+                } else if distance <= border {
+                    color = border_rgb;
+                }
+
+                let at = x * 3;
+                row[at] = color[0];
+                row[at + 1] = color[1];
+                row[at + 2] = color[2];
+            }
+        });
+    out
+}
+
+fn sample_rgb(rgb: &[u8], w: usize, h: usize, u: f32, v: f32) -> [u8; 3] {
+    if w == 0 || h == 0 {
+        return [0, 0, 0];
+    }
+    let fx = (u.clamp(0.0, 1.0) * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let at = |x: usize, y: usize, c: usize| rgb[(y * w + x) * 3 + c] as f32;
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let top = at(x0, y0, c) * (1.0 - tx) + at(x1, y0, c) * tx;
+        let bottom = at(x0, y1, c) * (1.0 - tx) + at(x1, y1, c) * tx;
+        out[c] = (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn sample_rgba(rgba: &[u8], w: usize, h: usize, u: f32, v: f32) -> [u8; 3] {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return [0, 0, 0];
+    }
+    let fx = (u.clamp(0.0, 1.0) * (w - 1) as f32).clamp(0.0, (w - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * (h - 1) as f32).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let at = |x: usize, y: usize, c: usize| rgba[(y * w + x) * 4 + c] as f32;
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let top = at(x0, y0, c) * (1.0 - tx) + at(x1, y0, c) * tx;
+        let bottom = at(x0, y1, c) * (1.0 - tx) + at(x1, y1, c) * tx;
+        out[c] = (top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
 }
 
 /// Simulated 16:9 live view with noise, motion, a fine ring and a grayscale ramp.

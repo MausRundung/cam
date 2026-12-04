@@ -37,21 +37,21 @@ fn main() {
     let cfg = PipelineConfig::default();
 
     let mut cpu = Processor::new();
-    cpu.process(&frame, &cfg);
+    cpu.process(&frame, &cfg, None);
     let started = Instant::now();
     let mut cpu_out = Frame::new(1, 1);
     for _ in 0..10 {
-        cpu_out = cpu.process(&frame, &cfg);
+        cpu_out = cpu.process(&frame, &cfg, None);
     }
     let cpu_ms = started.elapsed().as_secs_f64() * 100.0;
 
     let mut gpu = GpuPipeline::new().expect("GPU pipeline");
     println!("adapter: {}", gpu.adapter_name());
-    gpu.process(&frame, &cfg).expect("gpu warm-up");
+    gpu.process(&frame, &cfg, None).expect("gpu warm-up");
     let started = Instant::now();
     let mut gpu_out = Frame::new(1, 1);
     for _ in 0..10 {
-        gpu_out = gpu.process(&frame, &cfg).expect("gpu frame");
+        gpu_out = gpu.process(&frame, &cfg, None).expect("gpu frame");
     }
     let gpu_ms = started.elapsed().as_secs_f64() * 100.0;
 

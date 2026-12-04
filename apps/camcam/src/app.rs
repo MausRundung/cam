@@ -5,8 +5,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use camcam_capture::screen::{ScreenCapture, ScreenFrame, ScreenTarget, SourceOption};
 use camcam_capture::LiveView;
-use camcam_core::{Frame, PipelineConfig, UpscaleMode};
+use camcam_core::{ComposeConfig, ComposeCorner, Frame, OverlayFrame, PipelineConfig, UpscaleMode};
 use camcam_gpu::GpuPipeline;
 use camcam_pipeline::Processor;
 use raw_window_handle::HasWindowHandle;
@@ -17,7 +18,10 @@ use egui::{
 
 use crate::theme::{self, Icon};
 use crate::vcam;
-use crate::{autostart, tray};
+use crate::{autostart, hotkey, tray};
+
+const OFFLINE_PNG: &[u8] = include_bytes!("../assets/offline.png");
+const PAUSED_PNG: &[u8] = include_bytes!("../assets/paused.png");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -50,9 +54,9 @@ impl Tab {
 
 enum WorkerCmd {
     Config(PipelineConfig),
-    Paused(bool),
     Publish(bool),
     Active(bool),
+    Compose(Option<ComposeConfig>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -94,6 +98,10 @@ struct Saved {
     start_minimized: bool,
     close_to_tray: bool,
     auto_register: bool,
+    compose: bool,
+    screen_target: Option<ScreenTarget>,
+    compose_corner: ComposeCorner,
+    compose_inset: f32,
 }
 
 impl Default for Saved {
@@ -106,6 +114,10 @@ impl Default for Saved {
             start_minimized: true,
             close_to_tray: true,
             auto_register: true,
+            compose: false,
+            screen_target: None,
+            compose_corner: ComposeCorner::TopRight,
+            compose_inset: 0.24,
         }
     }
 }
@@ -129,9 +141,21 @@ pub struct CamCamApp {
     decode_ms: f32,
     backend: String,
     paused: bool,
+    paused_flag: Arc<AtomicBool>,
     compare: bool,
     split: f32,
     start_paused: bool,
+    compose: bool,
+    corner: ComposeCorner,
+    inset: f32,
+    screen_target: Option<ScreenTarget>,
+    screen: Option<ScreenCapture>,
+    screen_sources: Vec<SourceOption>,
+    screen_error: Option<String>,
+    screen_attempt: Instant,
+    latest_screen: Arc<Mutex<Option<Arc<ScreenFrame>>>>,
+    offline_tex: Option<egui::TextureHandle>,
+    paused_tex: Option<egui::TextureHandle>,
     publish: bool,
     registered: bool,
     dll_available: bool,
@@ -206,17 +230,30 @@ impl CamCamApp {
         };
         let vcam_ready = sink.is_some();
         let publish = saved.publish && registered;
-        let (cmd_tx, samples, feed_rx) = spawn_worker(saved.config.clone(), sink);
-        if saved.start_paused {
-            let _ = cmd_tx.send(WorkerCmd::Paused(true));
-        }
+        let paused_flag = Arc::new(AtomicBool::new(saved.start_paused));
+        let latest_screen: Arc<Mutex<Option<Arc<ScreenFrame>>>> = Arc::new(Mutex::new(None));
+        let (cmd_tx, samples, feed_rx) = spawn_worker(
+            saved.config.clone(),
+            sink,
+            paused_flag.clone(),
+            Arc::new(decode_card(OFFLINE_PNG)),
+            Arc::new(decode_card(PAUSED_PNG)),
+            latest_screen.clone(),
+        );
         if publish {
             let _ = cmd_tx.send(WorkerCmd::Publish(true));
         }
 
         let hidden = start_hidden && tray.is_some();
+        let initial_tab = match std::env::var("CAMCAM_TAB").as_deref() {
+            Ok("output") => Tab::Output,
+            Ok("processing") => Tab::Processing,
+            Ok("camera") => Tab::Camera,
+            Ok("settings") => Tab::Settings,
+            _ => Tab::Preview,
+        };
         let mut app = Self {
-            tab: Tab::Preview,
+            tab: initial_tab,
             cfg: saved.config.clone(),
             sent_cfg: saved.config.clone(),
             cmd_tx,
@@ -234,9 +271,21 @@ impl CamCamApp {
             decode_ms: 0.0,
             backend: "starting".to_owned(),
             paused: saved.start_paused,
+            paused_flag: paused_flag.clone(),
             compare: saved.compare,
             split: 0.5,
             start_paused: saved.start_paused,
+            compose: saved.compose,
+            corner: saved.compose_corner,
+            inset: saved.compose_inset,
+            screen_target: saved.screen_target.clone(),
+            screen: None,
+            screen_sources: camcam_capture::sources(),
+            screen_error: None,
+            screen_attempt: Instant::now() - Duration::from_secs(10),
+            latest_screen,
+            offline_tex: Some(card_texture(&cc.egui_ctx, "offline-card", OFFLINE_PNG)),
+            paused_tex: Some(card_texture(&cc.egui_ctx, "paused-card", PAUSED_PNG)),
             publish,
             registered,
             dll_available,
@@ -263,6 +312,15 @@ impl CamCamApp {
             save_deadline: None,
         };
         app.start_probe(&cc.egui_ctx);
+        app.sync_screen_demand();
+        if app.compose {
+            let _ = app.cmd_tx.send(WorkerCmd::Compose(Some(ComposeConfig {
+                corner: app.corner,
+                inset: app.inset,
+            })));
+        }
+        let ctx = cc.egui_ctx.clone();
+        hotkey::spawn(paused_flag, move || ctx.request_repaint());
         app
     }
 
@@ -411,7 +469,62 @@ impl CamCamApp {
 
     fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
-        let _ = self.cmd_tx.send(WorkerCmd::Paused(paused));
+        self.paused_flag.store(paused, Ordering::Relaxed);
+    }
+
+    fn sync_screen(&mut self) {
+        if !self.compose || self.screen_target.is_none() {
+            self.stop_screen();
+            return;
+        }
+        if self.screen.is_none() {
+            let Some(target) = self.screen_target.clone() else {
+                return;
+            };
+            if self.screen_error.is_some()
+                && self.screen_attempt.elapsed() < Duration::from_secs(2)
+            {
+                return;
+            }
+            self.screen_attempt = Instant::now();
+            match ScreenCapture::start(&target, self.latest_screen.clone()) {
+                Ok(capture) => {
+                    self.screen = Some(capture);
+                    self.screen_error = None;
+                }
+                Err(error) => {
+                    self.screen_error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn sync_screen_demand(&mut self) {
+        let wanted =
+            self.compose && !self.hidden && (self.publish || self.tab == Tab::Preview);
+        if wanted {
+            self.sync_screen();
+        } else {
+            self.stop_screen();
+        }
+    }
+
+    fn stop_screen(&mut self) {
+        self.screen = None;
+        if let Ok(mut slot) = self.latest_screen.lock() {
+            *slot = None;
+        }
+    }
+
+    fn send_compose(&self) {
+        let _ = self.cmd_tx.send(WorkerCmd::Compose(if self.compose {
+            Some(ComposeConfig {
+                corner: self.corner,
+                inset: self.inset,
+            })
+        } else {
+            None
+        }));
     }
 
     fn set_toast(&mut self, ctx: &egui::Context, message: impl Into<String>) {
@@ -433,6 +546,10 @@ impl CamCamApp {
             start_minimized: self.start_minimized,
             close_to_tray: self.close_to_tray,
             auto_register: self.auto_register,
+            compose: self.compose,
+            screen_target: self.screen_target.clone(),
+            compose_corner: self.corner,
+            compose_inset: self.inset,
         };
         let json = serde_json::to_string(&saved).unwrap_or_default();
         if json != self.saved_json && self.save_deadline.is_none() {
@@ -707,6 +824,41 @@ impl CamCamApp {
         );
         let image_rect = stage_rect.shrink(1.0);
 
+        let state_card = if self.paused {
+            self.paused_tex.as_ref()
+        } else if !matches!(self.feed, FeedState::Live) {
+            self.offline_tex.as_ref()
+        } else {
+            None
+        };
+
+        if let Some(card) = state_card {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            painter.image(card.id(), image_rect, uv, Color32::WHITE);
+            paint_tag(
+                painter,
+                pos2(image_rect.left() + 12.0, image_rect.bottom() - 12.0),
+                false,
+                if self.paused {
+                    "PAUSED · CTRL+ALT+P"
+                } else {
+                    self.feed.label()
+                },
+                if self.paused { theme::AMBER } else { theme::AMBER },
+            );
+            paint_tag(
+                painter,
+                pos2(image_rect.right() - 12.0, image_rect.top() + 12.0),
+                true,
+                &format!(
+                    "{}×{} · {}",
+                    self.out_dims.0,
+                    self.out_dims.1,
+                    self.mode_label()
+                ),
+                theme::MUTED,
+            );
+        } else {
         match (&self.out_tex, &self.raw_tex) {
             (Some(out), Some(raw)) => {
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -796,19 +948,22 @@ impl CamCamApp {
                 );
             }
         }
+        }
 
         let drag = ui.interact(stage_rect, Id::new("camcam-stage"), Sense::click_and_drag());
-        if self.compare && (drag.dragged() || drag.clicked()) {
+        if self.compare && state_card.is_none() && (drag.dragged() || drag.clicked()) {
             if let Some(pointer) = drag.interact_pointer_pos() {
                 self.split = ((pointer.x - image_rect.left()) / image_rect.width()).clamp(0.06, 0.94);
             }
         }
-        if self.compare && drag.hovered() {
+        if self.compare && state_card.is_none() && drag.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
 
     fn apply_preset(&mut self, index: usize) {
+        let flip_h = self.cfg.flip_horizontal;
+        let flip_v = self.cfg.flip_vertical;
         self.cfg = match index {
             0 => PipelineConfig {
                 temporal: false,
@@ -827,8 +982,11 @@ impl CamCamApp {
                 upscale: UpscaleMode::Lanczos3,
                 output_width: 1920,
                 test_noise: 0.10,
+                ..PipelineConfig::default()
             },
         };
+        self.cfg.flip_horizontal = flip_h;
+        self.cfg.flip_vertical = flip_v;
     }
 
     fn processing_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
@@ -872,6 +1030,8 @@ impl CamCamApp {
                 Layout::top_down(Align::Min),
                 |ui| {
                     self.source_card(ui);
+                    ui.add_space(12.0);
+                    self.framing_card(ui);
                     ui.add_space(12.0);
                     self.performance_card(ui);
                 },
@@ -947,6 +1107,24 @@ impl CamCamApp {
                         .color(theme::MUTED),
                 );
             }
+        });
+    }
+
+    fn framing_card(&mut self, ui: &mut egui::Ui) {
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Framing");
+            ui.add_space(4.0);
+            theme::switch_row(ui, "Mirror horizontally", &mut self.cfg.flip_horizontal);
+            theme::switch_row(ui, "Flip vertically", &mut self.cfg.flip_vertical);
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "Selfie mirror. Applies to the preview, the virtual camera and the corner overlay.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
         });
     }
 
@@ -1195,12 +1373,161 @@ impl CamCamApp {
         });
     }
 
+    fn layout_card(&mut self, ui: &mut egui::Ui) {
+        if self.screen_sources.is_empty() {
+            self.screen_sources = camcam_capture::sources();
+        }
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                theme::section_label(ui, "Screen layout");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mode = if self.compose { 1 } else { 0 };
+                    if let Some(index) =
+                        theme::segmented(ui, &["Camera only", "Screen + camera"], mode)
+                    {
+                        self.compose = index == 1;
+                        if self.compose && self.screen_target.is_none() {
+                            self.screen_target = self
+                                .screen_sources
+                                .iter()
+                                .find(|option| matches!(option.target, ScreenTarget::Monitor { .. }))
+                                .or_else(|| self.screen_sources.first())
+                                .map(|option| option.target.clone());
+                        }
+                        self.sync_screen();
+                        self.send_compose();
+                    }
+                });
+            });
+
+            if !self.compose {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Full-frame camera. Switch to Screen + camera to put the processed feed in a corner over a display or window of your choice.",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+                return;
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Source").size(12.0).color(theme::INK));
+                let current = self
+                    .screen_target
+                    .as_ref()
+                    .and_then(|target| self.screen_sources.iter().position(|o| &o.target == target));
+                let label = current
+                    .map(|index| self.screen_sources[index].label.clone())
+                    .unwrap_or_else(|| "Choose a display or window".to_owned());
+                let mut selected = current;
+                egui::ComboBox::from_id_salt("camcam-screen-source")
+                    .width(320.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (index, option) in self.screen_sources.iter().enumerate() {
+                            let text = format!("{}   ·   {}", option.label, option.detail);
+                            if ui.selectable_label(selected == Some(index), text).clicked() {
+                                selected = Some(index);
+                            }
+                        }
+                    });
+                if theme::secondary_button(ui, "Refresh").clicked() {
+                    self.screen_sources = camcam_capture::sources();
+                }
+                if let Some(index) = selected {
+                    let target = self.screen_sources[index].target.clone();
+                    if self.screen_target.as_ref() != Some(&target) {
+                        self.stop_screen();
+                        self.screen_target = Some(target);
+                        self.sync_screen();
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+            let corner = match self.corner {
+                ComposeCorner::TopLeft => 0,
+                ComposeCorner::TopRight => 1,
+                ComposeCorner::BottomLeft => 2,
+                ComposeCorner::BottomRight => 3,
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Camera corner").size(12.0).color(theme::INK));
+                if let Some(index) = theme::segmented(
+                    ui,
+                    &["Top left", "Top right", "Bottom left", "Bottom right"],
+                    corner,
+                ) {
+                    self.corner = match index {
+                        0 => ComposeCorner::TopLeft,
+                        1 => ComposeCorner::TopRight,
+                        2 => ComposeCorner::BottomLeft,
+                        _ => ComposeCorner::BottomRight,
+                    };
+                    self.send_compose();
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Camera size").size(12.0).color(theme::INK));
+                let mut percent = (self.inset * 100.0).round();
+                let response = ui.add(
+                    egui::Slider::new(&mut percent, 15.0..=40.0)
+                        .suffix("%")
+                        .show_value(true),
+                );
+                if response.changed() {
+                    self.inset = percent / 100.0;
+                    self.send_compose();
+                }
+            });
+
+            ui.add_space(8.0);
+            if let Some(error) = &self.screen_error {
+                ui.label(
+                    egui::RichText::new(format!("Capture: {error}"))
+                        .size(11.0)
+                        .color(theme::RED),
+                );
+            } else if let Some(screen) = &self.screen {
+                let frame = self
+                    .latest_screen
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.as_ref().map(|frame| (frame.width, frame.height)));
+                let detail = match frame {
+                    Some((width, height)) => format!(" · {width}×{height}"),
+                    None => " · waiting for frames".to_owned(),
+                };
+                ui.label(
+                    egui::RichText::new(format!("Sharing {}{detail}", screen.label()))
+                        .size(11.0)
+                        .color(theme::GREEN),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new("Pick a display or window to start sharing.")
+                        .size(11.0)
+                        .color(theme::MUTED),
+                );
+            }
+        });
+    }
+
     fn output_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         page_header(
             ui,
             "Output",
             "Publish the processed feed to every conferencing app.",
         );
+
+        self.layout_card(ui);
+        ui.add_space(14.0);
 
         let (status, status_color) = if !self.dll_available {
             ("FILTER DLL MISSING", theme::RED)
@@ -1507,6 +1834,25 @@ impl CamCamApp {
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(error).size(10.5).color(theme::RED));
             }
+            ui.add_space(6.0);
+            let (hint, color) = if hotkey::is_registered() {
+                (
+                    format!(
+                        "{} pauses the camera from anywhere, even while CamCam sits in the tray.",
+                        hotkey::COMBO
+                    ),
+                    theme::MUTED,
+                )
+            } else {
+                (
+                    format!(
+                        "{} is owned by another app, so the global pause hotkey is unavailable.",
+                        hotkey::COMBO
+                    ),
+                    theme::AMBER,
+                )
+            };
+            ui.label(egui::RichText::new(hint).size(10.5).color(color));
         });
 
         ui.add_space(12.0);
@@ -1601,6 +1947,25 @@ impl eframe::App for CamCamApp {
         if tray::take_quit() {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        let external_pause = self.paused_flag.load(Ordering::Relaxed);
+        if external_pause != self.paused {
+            self.paused = external_pause;
+            self.set_toast(
+                ctx,
+                if external_pause {
+                    format!("Paused · {} to resume", hotkey::COMBO)
+                } else {
+                    "Camera resumed".to_owned()
+                },
+            );
+        }
+        if let Some(screen) = &self.screen {
+            if screen.closed() {
+                self.screen = None;
+                self.screen_error = Some("the shared window closed".to_owned());
+                self.set_toast(ctx, "Screen source closed");
+            }
         }
         if let Ok(handle) = frame.window_handle() {
             if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
@@ -1697,6 +2062,7 @@ impl eframe::App for CamCamApp {
         self.persist_tick();
         self.toast_overlay(ctx);
         self.sync_demand();
+        self.sync_screen_demand();
         ctx.request_repaint_after(match (self.hidden, self.boot_hides) {
             (false, _) => Duration::from_millis(100),
             (true, 0) => Duration::from_millis(400),
@@ -1708,6 +2074,10 @@ impl eframe::App for CamCamApp {
 fn spawn_worker(
     config: PipelineConfig,
     vcam: Option<Arc<Mutex<vcam::Output>>>,
+    paused: Arc<AtomicBool>,
+    offline_card: Arc<Frame>,
+    paused_card: Arc<Frame>,
+    screen: Arc<Mutex<Option<Arc<ScreenFrame>>>>,
 ) -> (
     Sender<WorkerCmd>,
     Receiver<Sample>,
@@ -1815,10 +2185,12 @@ fn spawn_worker(
             None => Arc::from("CPU"),
         };
         let mut cfg = config;
-        let mut paused = false;
+        let mut compose: Option<ComposeConfig> = None;
         let mut publish = false;
         let mut active = true;
         let mut last_sent = Instant::now();
+        let mut last_frame = Instant::now();
+        let mut last_card = Instant::now() - Duration::from_secs(1);
         let mut fps = 0.0f32;
 
         loop {
@@ -1826,7 +2198,7 @@ fn spawn_worker(
             loop {
                 match cmd_rx.try_recv() {
                     Ok(WorkerCmd::Config(next)) => cfg = next,
-                    Ok(WorkerCmd::Paused(next)) => paused = next,
+                    Ok(WorkerCmd::Compose(next)) => compose = next,
                     Ok(WorkerCmd::Active(next)) => active = next,
                     Ok(WorkerCmd::Publish(next)) => {
                         publish = next;
@@ -1855,6 +2227,30 @@ fn spawn_worker(
             } else {
                 false
             };
+            let paused = paused.load(Ordering::Relaxed);
+
+            // While there is nothing live, camera apps get the branded card
+            // instead of a frozen or black frame.
+            if publish && consumer {
+                let card = if paused {
+                    Some(&paused_card)
+                } else if last_frame.elapsed() >= Duration::from_millis(1200) {
+                    Some(&offline_card)
+                } else {
+                    None
+                };
+                if let Some(card) = card {
+                    if last_card.elapsed() >= Duration::from_millis(500) {
+                        if let Some(sink) = &vcam {
+                            if let Ok(mut sink) = sink.lock() {
+                                sink.publish(card);
+                            }
+                        }
+                        last_card = Instant::now();
+                    }
+                }
+            }
+
             let want = !paused && (active || consumer);
             needed.store(want, Ordering::Relaxed);
             if !want {
@@ -1877,23 +2273,40 @@ fn spawn_worker(
             };
             let decode_ms = decode_started.elapsed().as_secs_f32() * 1000.0;
             let process_started = Instant::now();
+            let screen_frame = compose.and_then(|settings| {
+                screen
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                    .map(|frame| (frame, settings))
+            });
+            let overlay_frame = screen_frame.as_ref().map(|(frame, _)| OverlayFrame {
+                width: frame.width,
+                height: frame.height,
+                rgba: &frame.rgba,
+            });
+            let overlay = match (overlay_frame.as_ref(), screen_frame.as_ref()) {
+                (Some(frame), Some((_, settings))) => Some((frame, *settings)),
+                _ => None,
+            };
             let mut gpu_error = None;
             let out = if let Some(pipeline) = gpu.as_mut() {
-                match pipeline.process(&raw, &cfg) {
+                match pipeline.process(&raw, &cfg, overlay) {
                     Ok(frame) => frame,
                     Err(error) => {
                         gpu_error = Some(error);
-                        processor.process(&raw, &cfg)
+                        processor.process(&raw, &cfg, overlay)
                     }
                 }
             } else {
-                processor.process(&raw, &cfg)
+                processor.process(&raw, &cfg, overlay)
             };
             if let Some(error) = gpu_error {
                 eprintln!("[gpu] falling back to CPU: {error}");
                 gpu = None;
                 backend = Arc::from("CPU · GPU failed");
             }
+            last_frame = Instant::now();
             let process_ms = process_started.elapsed().as_secs_f32() * 1000.0;
             if publish && consumer {
                 if let Some(sink) = &vcam {
@@ -1964,6 +2377,33 @@ fn decode_live_frame(jpeg: &[u8]) -> Result<Frame, String> {
             rgb: rgb.into_raw(),
         })
     }
+}
+
+fn decode_card(bytes: &[u8]) -> Frame {
+    let image = image::load_from_memory(bytes)
+        .expect("embedded offline card")
+        .into_rgb8();
+    let (width, height) = image.dimensions();
+    Frame {
+        width,
+        height,
+        rgb: image.into_raw(),
+    }
+}
+
+fn card_texture(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
+    let image = image::load_from_memory(bytes)
+        .expect("embedded offline card")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    ctx.load_texture(
+        name,
+        egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            image.as_raw(),
+        ),
+        TextureOptions::LINEAR,
+    )
 }
 
 fn settings_path() -> PathBuf {

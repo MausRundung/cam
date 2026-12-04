@@ -8,7 +8,9 @@
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
-use camcam_core::{Frame, PipelineConfig, UpscaleMode};
+use camcam_core::{
+    ComposeConfig, ComposeCorner, Frame, OverlayFrame, PipelineConfig, UpscaleMode,
+};
 use wgpu::util::DeviceExt;
 
 const SPATIAL: &str = include_str!("shaders/spatial.wgsl");
@@ -18,6 +20,7 @@ const LANCZOS_H: &str = include_str!("shaders/lanczos_h.wgsl");
 const LANCZOS_V: &str = include_str!("shaders/lanczos_v.wgsl");
 const COPY: &str = include_str!("shaders/copy.wgsl");
 const PACK: &str = include_str!("shaders/pack.wgsl");
+const COMPOSE: &str = include_str!("shaders/compose.wgsl");
 
 const LANCZOS_Q: i32 = 14;
 const LANCZOS_ONE: i32 = 1 << LANCZOS_Q;
@@ -37,6 +40,20 @@ struct LanczosParams {
     src: [u32; 2],
     values: [f32; 4],
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ComposeParams {
+    out: [u32; 2],
+    base: [u32; 2],
+    _pad: [u32; 4],
+    view: [f32; 4],
+    rect: [f32; 4],
+    misc: [f32; 4],
+    flip: [f32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<ComposeParams>() == 96);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -91,6 +108,7 @@ pub struct GpuPipeline {
     lanczos_v_pipe: wgpu::ComputePipeline,
     copy_pipe: wgpu::ComputePipeline,
     pack_pipe: wgpu::ComputePipeline,
+    compose_pipe: wgpu::ComputePipeline,
 
     u_spatial: wgpu::Buffer,
     u_temporal: wgpu::Buffer,
@@ -99,6 +117,7 @@ pub struct GpuPipeline {
     u_lanczos_v: wgpu::Buffer,
     u_copy: wgpu::Buffer,
     u_pack: wgpu::Buffer,
+    u_compose: wgpu::Buffer,
 
     src_w: u32,
     src_h: u32,
@@ -112,6 +131,9 @@ pub struct GpuPipeline {
     temp: Option<GpuTexture>,
     scaled: Option<GpuTexture>,
     packed: Option<GpuTexture>,
+    base: Option<GpuTexture>,
+    base_w: u32,
+    base_h: u32,
     readback: Option<wgpu::Buffer>,
     taps_x: Option<wgpu::Buffer>,
     taps_y: Option<wgpu::Buffer>,
@@ -174,6 +196,7 @@ impl GpuPipeline {
             lanczos_v_pipe: make_pipe(LANCZOS_V, "lanczos-v"),
             copy_pipe: make_pipe(COPY, "copy"),
             pack_pipe: make_pipe(PACK, "pack"),
+            compose_pipe: make_pipe(COMPOSE, "compose"),
             u_spatial: uniform("u-spatial"),
             u_temporal: uniform("u-temporal"),
             u_sharpen: uniform("u-sharpen"),
@@ -181,6 +204,12 @@ impl GpuPipeline {
             u_lanczos_v: uniform("u-lanczos-v"),
             u_copy: uniform("u-copy"),
             u_pack: uniform("u-pack"),
+            u_compose: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("u-compose"),
+                size: std::mem::size_of::<ComposeParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
             adapter_name: info.name,
             device,
             queue,
@@ -195,6 +224,9 @@ impl GpuPipeline {
             temp: None,
             scaled: None,
             packed: None,
+            base: None,
+            base_w: 0,
+            base_h: 0,
             readback: None,
             taps_x: None,
             taps_y: None,
@@ -211,15 +243,50 @@ impl GpuPipeline {
         &mut self,
         input: &Frame,
         cfg: &PipelineConfig,
+        compose: Option<(&OverlayFrame<'_>, ComposeConfig)>,
     ) -> Result<Frame, String> {
         let debug = std::env::var_os("CAMCAM_GPU_DEBUG").is_some();
-        let started = std::time::Instant::now();        let (out_w, out_h) = target_dims(input, cfg);
+        let started = std::time::Instant::now();
+        let (out_w, out_h) = target_dims(input, cfg);
         if input.width != self.src_w
             || input.height != self.src_h
             || out_w != self.out_w
             || out_h != self.out_h
         {
             self.configure(input.width, input.height, out_w, out_h)?;
+        }
+        if let Some((base, _)) = compose {
+            let width = base.width.max(1);
+            let height = base.height.max(1);
+            if self.base.is_none() || self.base_w != width || self.base_h != height {
+                self.base = Some(GpuTexture::new(
+                    &self.device,
+                    "screen-base",
+                    width,
+                    height,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                ));
+                self.base_w = width;
+                self.base_h = height;
+            }
+            if base.rgba.len() >= width as usize * height as usize * 4 {
+                let texture = self.base.as_ref().unwrap();
+                self.queue.write_texture(
+                    texture.texture.as_image_copy(),
+                    base.rgba,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
         }
 
         let rgba = rgb_to_rgba(input);
@@ -403,27 +470,69 @@ impl GpuPipeline {
         }
 
         let packed = self.packed.as_ref().unwrap();
-        let pack_params = Params {
-            size: [self.out_w, self.out_h],
-            _pad0: [0; 2],
-            values: [1.0, 0.0, 0.0, 0.0],
-        };
-        self.queue
-            .write_buffer(&self.u_pack, 0, bytemuck::bytes_of(&pack_params));
-        let bind = self.bind_3(
-            "pack",
-            &self.pack_pipe,
-            &scaled.view,
-            &packed.view,
-            &self.u_pack,
-        );
-        dispatch(
-            &mut encoder,
-            &self.pack_pipe,
-            &bind,
-            self.out_w,
-            self.out_h,
-        );
+        if let Some((_, settings)) = compose {
+            let (view, rect, misc) =
+                compose_layout(self.out_w, self.out_h, self.base_w, self.base_h, &settings);
+            let params = ComposeParams {
+                out: [self.out_w, self.out_h],
+                base: [self.base_w, self.base_h],
+                _pad: [0; 4],
+                view,
+                rect,
+                misc,
+                flip: [
+                    cfg.flip_horizontal as u8 as f32,
+                    cfg.flip_vertical as u8 as f32,
+                    0.0,
+                    0.0,
+                ],
+            };
+            self.queue
+                .write_buffer(&self.u_compose, 0, bytemuck::bytes_of(&params));
+            let base = self.base.as_ref().unwrap();
+            let bind = self.bind_4(
+                "compose",
+                &self.compose_pipe,
+                &base.view,
+                &scaled.view,
+                &packed.view,
+                &self.u_compose,
+            );
+            dispatch(
+                &mut encoder,
+                &self.compose_pipe,
+                &bind,
+                self.out_w,
+                self.out_h,
+            );
+        } else {
+            let pack_params = Params {
+                size: [self.out_w, self.out_h],
+                _pad0: [0; 2],
+                values: [
+                    1.0,
+                    cfg.flip_horizontal as u8 as f32,
+                    cfg.flip_vertical as u8 as f32,
+                    0.0,
+                ],
+            };
+            self.queue
+                .write_buffer(&self.u_pack, 0, bytemuck::bytes_of(&pack_params));
+            let bind = self.bind_3(
+                "pack",
+                &self.pack_pipe,
+                &scaled.view,
+                &packed.view,
+                &self.u_pack,
+            );
+            dispatch(
+                &mut encoder,
+                &self.pack_pipe,
+                &bind,
+                self.out_w,
+                self.out_h,
+            );
+        }
 
         let readback = self.readback.as_ref().unwrap();
         encoder.copy_texture_to_buffer(
@@ -716,6 +825,42 @@ fn target_dims(input: &Frame, cfg: &PipelineConfig) -> (u32, u32) {
             (width, height)
         }
     }
+}
+
+fn compose_layout(
+    out_w: u32,
+    out_h: u32,
+    base_w: u32,
+    base_h: u32,
+    cfg: &ComposeConfig,
+) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let ow = out_w.max(1) as f32;
+    let oh = out_h.max(1) as f32;
+    let bw = base_w.max(1) as f32;
+    let bh = base_h.max(1) as f32;
+    let scale = (ow / bw).min(oh / bh);
+    let view_w = bw * scale;
+    let view_h = bh * scale;
+    let view = [
+        (ow - view_w) * 0.5,
+        (oh - view_h) * 0.5,
+        view_w,
+        view_h,
+    ];
+
+    let inset = cfg.inset.clamp(0.12, 0.5);
+    let inset_w = (ow * inset).round().max(64.0);
+    let inset_h = (inset_w * oh / ow).round().max(36.0);
+    let margin = (ow * 0.022).round().max(6.0);
+    let (x, y) = match cfg.corner {
+        ComposeCorner::TopLeft => (margin, margin),
+        ComposeCorner::TopRight => (ow - inset_w - margin, margin),
+        ComposeCorner::BottomLeft => (margin, oh - inset_h - margin),
+        ComposeCorner::BottomRight => (ow - inset_w - margin, oh - inset_h - margin),
+    };
+    let rect = [x, y, inset_w, inset_h];
+    let misc = [(ow / 95.0).max(8.0), (ow / 600.0).max(1.5), 0.0, 0.0];
+    (view, rect, misc)
 }
 
 fn rgb_to_rgba(frame: &Frame) -> Vec<u8> {

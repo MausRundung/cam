@@ -1,5 +1,7 @@
+pub mod screen;
 pub mod wpd;
 
+pub use screen::{ScreenCapture, ScreenFrame, ScreenTarget, SourceOption, sources};
 pub use wpd::{LiveView, find_eos_device};
 
 pub const CANON_VID: u16 = 0x04A9;

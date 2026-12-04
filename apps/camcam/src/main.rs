@@ -4,6 +4,7 @@
 
 mod app;
 mod autostart;
+mod hotkey;
 mod instance;
 mod theme;
 mod tray;

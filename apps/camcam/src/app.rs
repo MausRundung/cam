@@ -704,14 +704,7 @@ impl CamCamApp {
 
     fn preview_page(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new("Preview").font(theme::bold(21.0)).color(theme::INK));
-                ui.label(
-                    egui::RichText::new("EOS 1300D · live view through the denoise and upscale pipeline")
-                        .size(11.5)
-                        .color(theme::MUTED),
-                );
-            });
+            ui.label(egui::RichText::new("Preview").font(theme::bold(21.0)).color(theme::INK));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = if self.paused { "Resume" } else { "Pause" };
                 if theme::primary_button(ui, label).clicked() {
@@ -794,15 +787,7 @@ impl CamCamApp {
             );
         });
 
-        ui.add_space(14.0);
-        ui.label(
-            egui::RichText::new(
-                "Live view streams from the EOS 1300D over USB PTP, is centre-cropped to 16:9, then denoised, sharpened and upscaled on the GPU. The virtual camera republishes the processed frames.",
-            )
-            .size(11.0)
-            .color(theme::MUTED.gamma_multiply(0.9)),
-        );
-    }
+        }
 
     fn mode_label(&self) -> &'static str {
         if !self.cfg.spatial

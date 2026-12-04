@@ -6,6 +6,7 @@ members = [
   "crates/capture",
   "crates/vcam-shm",
   "crates/vcam-dshow",
+  "crates/gpu",
   "apps/camcam",
 ]
 
@@ -21,6 +22,10 @@ camcam-pipeline = { path = "crates/pipeline" }
 camcam-capture = { path = "crates/capture" }
 camcam-vcam-shm = { path = "crates/vcam-shm" }
 camcam-vcam-dshow = { path = "crates/vcam-dshow" }
+camcam-gpu = { path = "crates/gpu" }
+wgpu = "25"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
 windows = "0.62.2"
 windows-core = "0.62"
 thiserror = "2"
@@ -42,6 +47,9 @@ opt-level = 2
 opt-level = 3
 
 [profile.dev.package.camcam-vcam-shm]
+opt-level = 3
+
+[profile.dev.package.camcam-gpu]
 opt-level = 3
 
 [profile.release]

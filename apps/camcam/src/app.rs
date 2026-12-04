@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use camcam_capture::LiveView;
 use camcam_core::{Frame, PipelineConfig, UpscaleMode};
+use camcam_gpu::GpuPipeline;
 use camcam_pipeline::Processor;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Rect, Sense,
@@ -78,6 +79,7 @@ struct Sample {
     process_ms: f32,
     capture_ms: f32,
     decode_ms: f32,
+    backend: Arc<str>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -117,6 +119,7 @@ pub struct CamCamApp {
     process_ms: f32,
     capture_ms: f32,
     decode_ms: f32,
+    backend: String,
     paused: bool,
     compare: bool,
     split: f32,
@@ -181,6 +184,7 @@ impl CamCamApp {
             process_ms: 0.0,
             capture_ms: 0.0,
             decode_ms: 0.0,
+            backend: "starting".to_owned(),
             paused: saved.start_paused,
             compare: saved.compare,
             split: 0.5,
@@ -241,6 +245,7 @@ impl CamCamApp {
         self.process_ms = sample.process_ms;
         self.capture_ms = sample.capture_ms;
         self.decode_ms = sample.decode_ms;
+        self.backend = sample.backend.to_string();
         self.last_out = Some(sample.out.clone());
 
         if self.tab != Tab::Preview {
@@ -582,7 +587,7 @@ impl CamCamApp {
         ui.add_space(14.0);
         ui.label(
             egui::RichText::new(
-                "Live view streams from the EOS 1300D over USB PTP, is centre-cropped to 16:9, then denoised, sharpened and upscaled. The virtual camera republishes the processed frames.",
+                "Live view streams from the EOS 1300D over USB PTP, is centre-cropped to 16:9, then denoised, sharpened and upscaled on the GPU. The virtual camera republishes the processed frames.",
             )
             .size(11.0)
             .color(theme::MUTED.gamma_multiply(0.9)),
@@ -746,7 +751,7 @@ impl CamCamApp {
         page_header(
             ui,
             "Processing",
-            "Real-time CPU stack · every control re-processes the live frame.",
+            "Real-time GPU compute · automatic CPU fallback",
         );
 
         let current = preset_of(&self.cfg);
@@ -905,14 +910,14 @@ impl CamCamApp {
             theme::key_value(ui, "USB read", format!("{:.1} ms", self.capture_ms));
             theme::key_value(ui, "JPEG decode", format!("{:.1} ms", self.decode_ms));
             theme::key_value(ui, "Pipeline", format!("{:.1} ms", self.process_ms));
-            theme::key_value(ui, "Path", "CPU · fixed-point · rayon");
+            theme::key_value(ui, "Backend", self.backend.clone());
             theme::key_value(ui, "Budget", "33.3 ms");
             ui.add_space(10.0);
             theme::divider(ui);
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "GPU (wgpu) and neural upscaling are the next milestone; this build keeps the pipeline pure CPU Rust.",
+                    "Denoise, temporal blend, sharpening and Lanczos scaling run as wgpu compute passes on the GPU (DX12/Vulkan). The fixed-point CPU pipeline stays as an automatic fallback.",
                 )
                 .size(11.0)
                 .color(theme::MUTED),
@@ -1595,6 +1600,24 @@ fn spawn_worker(
 
     std::thread::spawn(move || {
         let mut processor = Processor::new();
+        let mut gpu = if std::env::var_os("CAMCAM_CPU").is_some() {
+            None
+        } else {
+            match GpuPipeline::new() {
+                Ok(pipeline) => {
+                    eprintln!("[gpu] compute backend: {}", pipeline.adapter_name());
+                    Some(pipeline)
+                }
+                Err(error) => {
+                    eprintln!("[gpu] unavailable, using CPU: {error}");
+                    None
+                }
+            }
+        };
+        let mut backend: Arc<str> = match &gpu {
+            Some(pipeline) => Arc::from(format!("GPU · {}", pipeline.adapter_name())),
+            None => Arc::from("CPU"),
+        };
         let mut cfg = config;
         let mut paused = false;
         let mut publish = false;
@@ -1658,7 +1681,23 @@ fn spawn_worker(
             };
             let decode_ms = decode_started.elapsed().as_secs_f32() * 1000.0;
             let process_started = Instant::now();
-            let out = processor.process(&raw, &cfg);
+            let mut gpu_error = None;
+            let out = if let Some(pipeline) = gpu.as_mut() {
+                match pipeline.process(&raw, &cfg) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        gpu_error = Some(error);
+                        processor.process(&raw, &cfg)
+                    }
+                }
+            } else {
+                processor.process(&raw, &cfg)
+            };
+            if let Some(error) = gpu_error {
+                eprintln!("[gpu] falling back to CPU: {error}");
+                gpu = None;
+                backend = Arc::from("CPU · GPU failed");
+            }
             let process_ms = process_started.elapsed().as_secs_f32() * 1000.0;
             if publish && consumer {
                 if let Some(sink) = &vcam {
@@ -1687,6 +1726,7 @@ fn spawn_worker(
                 process_ms,
                 capture_ms,
                 decode_ms,
+                backend: backend.clone(),
             };
             match sample_tx.try_send(sample) {
                 Ok(()) => {}

@@ -9,6 +9,7 @@ const ICON_SIZES: &[usize] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../crates/brand/src/lib.rs");
+    println!("cargo:rerun-if-changed=../../crates/brand/assets/logo.png");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

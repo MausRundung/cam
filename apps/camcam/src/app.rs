@@ -638,28 +638,12 @@ impl CamCamApp {
         ui.add_space(8.0);
         self.rail_camera(ui);
 
-        let (status, color) = if self.probing {
-            ("Scanning USB…", theme::AMBER)
-        } else if self.probe.accessible {
-            ("Camera on USB", theme::GREEN)
-        } else {
-            ("Camera absent", theme::AMBER)
-        };
-
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(
                 egui::RichText::new("Cam | JD 0.1.0 · MIT")
                     .size(10.0)
                     .color(theme::MUTED.gamma_multiply(0.8)),
             );
-            ui.add_space(10.0);
-            theme::divider(ui);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                ui.painter().circle_filled(rect.center(), 2.5, color);
-                ui.label(egui::RichText::new(status).size(10.5).color(color));
-            });
         });
     }
 

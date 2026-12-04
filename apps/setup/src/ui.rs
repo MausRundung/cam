@@ -32,14 +32,14 @@ pub fn run(icon: Arc<egui::IconData>, uninstall: bool) -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([520.0, 470.0])
         .with_resizable(false)
-        .with_title("CamCam Setup")
+        .with_title("Cam | JD Setup")
         .with_icon(icon);
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
     };
     eframe::run_native(
-        "CamCam Setup",
+        "Cam | JD Setup",
         options,
         Box::new(move |cc| Ok(Box::new(SetupApp::new(cc, uninstall)))),
     )
@@ -98,7 +98,7 @@ impl SetupApp {
             Ok(outcome) => {
                 self.installed = true;
                 self.autostart = install::autostart_enabled();
-                let mut message = format!("CamCam {} is installed.", install::VERSION);
+                let mut message = format!("Cam | JD {} is installed.", install::VERSION);
                 for warning in &outcome.warnings {
                     message.push_str("\n");
                     message.push_str(warning);
@@ -114,7 +114,7 @@ impl SetupApp {
             Ok(warnings) => {
                 self.installed = false;
                 self.autostart = false;
-                let mut message = "CamCam was removed from this PC.".to_owned();
+                let mut message = "Cam | JD was removed from this PC.".to_owned();
                 for warning in &warnings {
                     message.push_str("\n");
                     message.push_str(warning);
@@ -139,7 +139,7 @@ impl eframe::App for SetupApp {
                     ui.image((self.logo.id(), egui::vec2(58.0, 58.0)));
                     ui.add_space(14.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("CamCam").size(26.0).strong().color(INK));
+                        ui.label(RichText::new("Cam | JD").size(26.0).strong().color(INK));
                         ui.label(
                             RichText::new(format!("Setup · version {}", install::VERSION))
                                 .size(12.0)
@@ -161,7 +161,7 @@ impl SetupApp {
     fn install_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
             RichText::new(
-                "Installs CamCam for this Windows user into your local programs folder. No administrator rights are needed.",
+                "Installs Cam | JD for this Windows user into your local programs folder. No administrator rights are needed.",
             )
             .size(13.0)
             .color(MUTED),
@@ -174,14 +174,14 @@ impl SetupApp {
             ui.visuals_mut().selection.bg_fill = ACCENT;
             ui.checkbox(
                 &mut self.autostart,
-                RichText::new("Start CamCam with Windows")
+                RichText::new("Start Cam | JD with Windows")
                     .size(13.5)
                     .color(INK),
             );
             ui.add_space(6.0);
             ui.checkbox(
                 &mut self.desktop_shortcut,
-                RichText::new("Put a CamCam shortcut on the desktop")
+                RichText::new("Put a Cam | JD shortcut on the desktop")
                     .size(13.5)
                     .color(INK),
             );
@@ -203,7 +203,7 @@ impl SetupApp {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     if ok {
-                        if primary(ui, "Open CamCam").clicked() {
+                        if primary(ui, "Open Cam | JD").clicked() {
                             let _ = std::process::Command::new(install::installed_exe()).spawn();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -230,15 +230,15 @@ impl SetupApp {
             Phase::Idle => {
                 ui.horizontal(|ui| {
                     let label = if self.installed {
-                        "Reinstall CamCam"
+                        "Reinstall Cam | JD"
                     } else {
-                        "Install CamCam"
+                        "Install Cam | JD"
                     };
                     if primary(ui, label).clicked() {
                         self.run_install();
                     }
                     if self.installed {
-                        if secondary(ui, "Open CamCam").clicked() {
+                        if secondary(ui, "Open Cam | JD").clicked() {
                             let _ = std::process::Command::new(install::installed_exe()).spawn();
                         }
                         if secondary(ui, "Uninstall").clicked() {
@@ -261,7 +261,7 @@ impl SetupApp {
 
     fn remove_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
-            RichText::new("Remove CamCam from this PC?")
+            RichText::new("Remove Cam | JD from this PC?")
                 .size(19.0)
                 .strong()
                 .color(INK),
@@ -279,7 +279,7 @@ impl SetupApp {
             Phase::Done(message) => {
                 let warnings = split_warnings(message).1;
                 ui.label(
-                    RichText::new("CamCam was removed from this PC.")
+                    RichText::new("Cam | JD was removed from this PC.")
                         .size(13.0)
                         .color(GREEN),
                 );
@@ -301,7 +301,7 @@ impl SetupApp {
             Phase::Idle => {
                 if !self.installed {
                     ui.label(
-                        RichText::new("CamCam is not installed.")
+                        RichText::new("Cam | JD is not installed.")
                             .size(13.0)
                             .color(MUTED),
                     );
@@ -311,7 +311,7 @@ impl SetupApp {
                     }
                 } else {
                     ui.horizontal(|ui| {
-                        if primary(ui, "Remove CamCam").clicked() {
+                        if primary(ui, "Remove Cam | JD").clicked() {
                             self.run_uninstall();
                         }
                         if secondary(ui, "Cancel").clicked() {

@@ -18,8 +18,8 @@ fn main() {
 
     let mut res = winresource::WindowsResource::new();
     res.set_icon(icon.to_str().expect("icon path"));
-    res.set("ProductName", "CamCam");
-    res.set("FileDescription", "CamCam virtual camera");
+    res.set("ProductName", "Cam | JD");
+    res.set("FileDescription", "Cam | JD");
     res.set("CompanyName", "Jansky Design");
     res.set("LegalCopyright", "MIT License");
     res.compile().expect("compile Windows resources");

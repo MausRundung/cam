@@ -31,7 +31,7 @@ fn main() -> eframe::Result<()> {
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 800.0])
         .with_min_inner_size([1000.0, 680.0])
-        .with_title("CamCam")
+        .with_title("Cam | JD")
         .with_decorations(false)
         .with_app_id("camcam")
         .with_visible(!start_hidden)
@@ -43,7 +43,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "CamCam",
+        "Cam | JD",
         options,
         Box::new(move |cc| Ok(Box::new(app::CamCamApp::new(cc, start_hidden, icon.clone())))),
     )

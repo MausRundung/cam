@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use camcam_vcam_shm::{FILTER_CLSID, FILTER_DLL_NAME, FRIENDLY_NAME};
+use camcam_vcam_shm::{FILTER_CLSID, FILTER_DLL_NAME};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, FreeLibrary};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -27,6 +27,9 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CamCam";
 const VIDEO_INPUT_CATEGORY: &str = "{860BB310-5D01-11D0-BD3B-00A0C911CE86}";
 const APP_EXE_NAME: &str = "camcam.exe";
+const SHORTCUT_NAME: &str = "Cam JD.lnk";
+const LEGACY_SHORTCUT: &str = "CamCam.lnk";
+const PRODUCT_NAME: &str = "Cam | JD";
 const ICON_PREFIX: &str = "camcam-";
 const UNINSTALLER_NAME: &str = "uninstall.exe";
 
@@ -87,7 +90,7 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     let exe = dir.join(APP_EXE_NAME);
     write_app(&exe, APP_EXE).map_err(|error| {
         format!(
-            "cannot write {}: {error}. Close CamCam and try again.",
+            "cannot write {}: {error}. Close Cam | JD and try again.",
             exe.display()
         )
     })?;
@@ -115,7 +118,7 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     }
 
     write_uninstall_entry(&dir, &icon, &uninstaller).unwrap_or_else(|error| {
-        warnings.push(format!("cannot list CamCam in Apps & features: {error}"))
+        warnings.push(format!("cannot list Cam | JD in Apps & features: {error}"))
     });
 
     if let Err(error) = set_run_entry(options.autostart, &exe) {
@@ -126,7 +129,8 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     if options.desktop_shortcut {
         match known_folder(&FOLDERID_Desktop) {
             Ok(desktop) => {
-                if let Err(error) = create_shortcut(&desktop.join("CamCam.lnk"), &exe, &dir, &icon)
+                remove_legacy_links(&desktop);
+                if let Err(error) = create_shortcut(&desktop.join(SHORTCUT_NAME), &exe, &dir, &icon)
                 {
                     warnings.push(format!("desktop shortcut: {error}"));
                 } else {
@@ -138,7 +142,8 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     }
     match known_folder(&FOLDERID_Programs) {
         Ok(programs) => {
-            if let Err(error) = create_shortcut(&programs.join("CamCam.lnk"), &exe, &dir, &icon) {
+            remove_legacy_links(&programs);
+            if let Err(error) = create_shortcut(&programs.join(SHORTCUT_NAME), &exe, &dir, &icon) {
                 warnings.push(format!("Start menu shortcut: {error}"));
             } else {
                 created += 1;
@@ -149,7 +154,7 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
 
     if let Err(error) = register_filter(&dll) {
         warnings.push(format!(
-            "virtual camera registration: {error}; CamCam registers it on first start"
+            "virtual camera registration: {error}; Cam | JD registers it on first start"
         ));
     } else {
         let _ = camcam_vcam_shm::write_preferred_format(camcam_vcam_shm::PreferredFormat {
@@ -160,7 +165,7 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     }
 
     println!(
-        "[setup] installed CamCam {VERSION} to {} ({created} shortcuts)",
+        "[setup] installed Cam | JD {VERSION} to {} ({created} shortcuts)",
         dir.display()
     );
     Ok(Outcome { dir, warnings })
@@ -199,9 +204,11 @@ pub fn uninstall() -> Result<Vec<String>, String> {
         known_folder(&FOLDERID_Programs),
     ] {
         if let Ok(folder) = folder {
-            let link = folder.join("CamCam.lnk");
-            let _ = std::fs::remove_file(&link);
-            notify_shell(&link);
+            for name in [SHORTCUT_NAME, LEGACY_SHORTCUT] {
+                let link = folder.join(name);
+                let _ = std::fs::remove_file(&link);
+                notify_shell(&link);
+            }
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -211,7 +218,7 @@ pub fn uninstall() -> Result<Vec<String>, String> {
     let _ = std::fs::remove_dir_all(&dir);
     schedule_cleanup(&dir);
 
-    println!("[setup] removed CamCam from {}", dir.display());
+    println!("[setup] removed Cam | JD from {}", dir.display());
     Ok(warnings)
 }
 
@@ -306,7 +313,7 @@ fn create_shortcut(
             .map_err(|error| error.to_string())?;
         link.SetWorkingDirectory(&HSTRING::from(workdir))
             .map_err(|error| error.to_string())?;
-        link.SetDescription(&HSTRING::from("CamCam virtual camera"))
+        link.SetDescription(&HSTRING::from("Cam | JD virtual camera"))
             .map_err(|error| error.to_string())?;
         link.SetIconLocation(&HSTRING::from(icon), 0)
             .map_err(|error| error.to_string())?;
@@ -343,6 +350,14 @@ fn content_hash(bytes: &[u8]) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
+}
+
+fn remove_legacy_links(folder: &Path) {
+    let link = folder.join(LEGACY_SHORTCUT);
+    if link.exists() {
+        let _ = std::fs::remove_file(&link);
+        notify_shell(&link);
+    }
 }
 
 fn remove_stale_icons(dir: &Path, keep: &str) {
@@ -432,7 +447,7 @@ fn set_run_entry(enabled: bool, exe: &Path) -> Result<(), String> {
 }
 
 fn write_uninstall_entry(dir: &Path, icon: &Path, uninstaller: &Path) -> Result<(), String> {
-    set_string(UNINSTALL_KEY, Some("DisplayName"), FRIENDLY_NAME)?;
+    set_string(UNINSTALL_KEY, Some("DisplayName"), PRODUCT_NAME)?;
     set_string(UNINSTALL_KEY, Some("DisplayVersion"), VERSION)?;
     set_string(UNINSTALL_KEY, Some("Publisher"), PUBLISHER)?;
     set_string(

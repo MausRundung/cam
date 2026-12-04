@@ -17,8 +17,8 @@ fn main() {
         fs::write(&icon, camcam_brand::ico_bytes(ICON_SIZES)).expect("write icon");
         let mut res = winresource::WindowsResource::new();
         res.set_icon(icon.to_str().expect("icon path"));
-        res.set("ProductName", "CamCam");
-        res.set("FileDescription", "CamCam Setup");
+        res.set("ProductName", "Cam | JD");
+        res.set("FileDescription", "Cam | JD Setup");
         res.set("CompanyName", "Jansky Design");
         res.set("LegalCopyright", "MIT License");
         res.compile().expect("compile Windows resources");

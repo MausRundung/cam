@@ -132,6 +132,7 @@ pub struct CamCamApp {
     feed_rx: Receiver<FeedState>,
     raw_tex: Option<egui::TextureHandle>,
     out_tex: Option<egui::TextureHandle>,
+    logo_tex: egui::TextureHandle,
     raw_dims: (u32, u32),
     out_dims: (u32, u32),
     last_out: Option<Arc<Frame>>,
@@ -189,6 +190,14 @@ impl CamCamApp {
         icon: Arc<egui::IconData>,
     ) -> Self {
         theme::install(&cc.egui_ctx);
+        let logo_tex = cc.egui_ctx.load_texture(
+            "camcam-mark",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
 
         let settings_path = settings_path();
         let saved = std::fs::read_to_string(&settings_path)
@@ -262,6 +271,7 @@ impl CamCamApp {
             feed_rx,
             raw_tex: None,
             out_tex: None,
+            logo_tex,
             raw_dims: (960, 540),
             out_dims: (1280, 720),
             last_out: None,
@@ -334,7 +344,7 @@ impl CamCamApp {
                 self.set_toast(
                     ctx,
                     if enabled {
-                        "CamCam will start with Windows"
+                        "Cam | JD will start with Windows"
                     } else {
                         "Auto-start disabled"
                     },
@@ -582,10 +592,9 @@ impl CamCamApp {
         }
 
         ui.horizontal_centered(|ui| {
-            let (logo, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
-            paint_logo(ui.painter(), logo);
+            ui.add(egui::Image::new((self.logo_tex.id(), Vec2::splat(26.0))));
             ui.add_space(2.0);
-            ui.label(egui::RichText::new("CamCam").font(theme::bold(15.0)).color(theme::INK));
+            ui.label(egui::RichText::new("Cam | JD").font(theme::bold(15.0)).color(theme::INK));
             ui.add_space(6.0);
             theme::chip(ui, "CLEAN ROOM", theme::MUTED, Some(theme::BRAND_PINK));
             let (source_chip, source_color) = match self.feed {
@@ -648,7 +657,7 @@ impl CamCamApp {
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(
-                egui::RichText::new("CamCam 0.1.0 · MIT")
+                egui::RichText::new("Cam | JD 0.1.0 · MIT")
                     .size(10.0)
                     .color(theme::MUTED.gamma_multiply(0.8)),
             );
@@ -1626,7 +1635,7 @@ impl CamCamApp {
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Build the filter first: cargo build --release -p camcam-vcam-dshow, then restart CamCam.",
+                            "Build the filter first: cargo build --release -p camcam-vcam-dshow, then restart Cam | JD.",
                         )
                         .size(10.5)
                         .color(theme::MUTED),
@@ -1825,7 +1834,7 @@ impl CamCamApp {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "Closing the window keeps CamCam in the notification area while the virtual camera stays available. Left-click the tray icon to reopen; right-click for the menu.",
+                    "Closing the window keeps Cam | JD in the notification area while the virtual camera stays available. Left-click the tray icon to reopen; right-click for the menu.",
                 )
                 .size(11.0)
                 .color(theme::MUTED),
@@ -1838,7 +1847,7 @@ impl CamCamApp {
             let (hint, color) = if hotkey::is_registered() {
                 (
                     format!(
-                        "{} pauses the camera from anywhere, even while CamCam sits in the tray.",
+                        "{} pauses the camera from anywhere, even while Cam | JD sits in the tray.",
                         hotkey::COMBO
                     ),
                     theme::MUTED,
@@ -1868,7 +1877,7 @@ impl CamCamApp {
                 ui.horizontal(|ui| {
                     if theme::secondary_button(ui, "Copy diagnostics").clicked() {
                         let text = format!(
-                            "CamCam {} · egui 0.32 glow · {}×{} → {}×{} · {:.1} fps · {:.1} ms",
+                            "Cam | JD {} · egui 0.32 glow · {}×{} → {}×{} · {:.1} fps · {:.1} ms",
                             env!("CARGO_PKG_VERSION"),
                             self.raw_dims.0,
                             self.raw_dims.1,
@@ -1892,7 +1901,7 @@ impl CamCamApp {
                 ui.set_width(ui.available_width());
                 theme::section_label(ui, "About");
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new("CamCam 0.1.0").font(theme::bold(14.0)));
+                ui.label(egui::RichText::new("Cam | JD 0.1.0").font(theme::bold(14.0)));
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
@@ -2636,17 +2645,6 @@ fn paint_tab_icon(painter: &egui::Painter, rect: Rect, tab: Tab, color: Color32)
     }
 }
 
-fn paint_logo(painter: &egui::Painter, rect: Rect) {
-    let center = rect.center();
-    let radius = rect.width() * 0.42;
-    painter.circle_stroke(center, radius, Stroke::new(2.0_f32, theme::BRAND_PINK));
-    painter.circle_filled(center, radius * 0.42, theme::BRAND_BLUE);
-    painter.circle_filled(
-        center + vec2(-radius * 0.42, -radius * 0.42),
-        radius * 0.12,
-        Color32::from_white_alpha(220),
-    );
-}
 
 fn paint_tag(painter: &egui::Painter, anchor: egui::Pos2, right: bool, text: &str, dot: Color32) {
     let galley = painter.layout_no_wrap(

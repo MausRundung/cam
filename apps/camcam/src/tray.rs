@@ -26,7 +26,7 @@ pub struct Tray {
 
 pub fn install(icon: &IconData, autostart_enabled: bool) -> Result<Tray, String> {
     let menu = Menu::new();
-    let show = MenuItem::with_id("camcam.show", "Show CamCam", true, None);
+    let show = MenuItem::with_id("camcam.show", "Show Cam | JD", true, None);
     let start = CheckMenuItem::with_id(
         "camcam.autostart",
         "Start with Windows",
@@ -43,7 +43,7 @@ pub fn install(icon: &IconData, autostart_enabled: bool) -> Result<Tray, String>
         .map_err(|error| format!("tray icon: {error}"))?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("CamCam")
+        .with_tooltip("Cam | JD")
         .with_icon(icon)
         .with_menu_on_left_click(false)
         .build()

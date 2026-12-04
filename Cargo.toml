@@ -7,7 +7,9 @@ members = [
   "crates/vcam-shm",
   "crates/vcam-dshow",
   "crates/gpu",
+  "crates/brand",
   "apps/camcam",
+  "apps/setup",
 ]
 
 [workspace.package]
@@ -23,6 +25,7 @@ camcam-capture = { path = "crates/capture" }
 camcam-vcam-shm = { path = "crates/vcam-shm" }
 camcam-vcam-dshow = { path = "crates/vcam-dshow" }
 camcam-gpu = { path = "crates/gpu" }
+camcam-brand = { path = "crates/brand" }
 wgpu = "25"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"

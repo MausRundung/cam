@@ -1,0 +1,9 @@
+[package]
+name = "camcam-brand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CamCam app icon raster shared by the app and the installer"
+
+[dependencies]
+png = "0.17"

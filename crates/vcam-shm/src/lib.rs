@@ -71,7 +71,7 @@ impl PreferredFormat {
 }
 
 /// Device name applications show for the virtual camera.
-pub const FRIENDLY_NAME: &str = "CamCam Virtual Camera";
+pub const FRIENDLY_NAME: &str = "CamCam";
 /// COM class ID of the Windows DirectShow source filter (generated for this
 /// project).
 pub const FILTER_CLSID: u128 = 0xCA3CC0A1_6F2D4D8B_9B612A7D_5E314C88;

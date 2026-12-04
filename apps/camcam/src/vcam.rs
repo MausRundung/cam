@@ -28,9 +28,23 @@ fn instance_path() -> String {
 }
 
 pub fn dll_available() -> bool {
-    std::env::current_exe()
-        .map(|exe| exe.with_file_name(camcam_vcam_shm::FILTER_DLL_NAME).exists())
-        .unwrap_or(false)
+    filter_dll().is_some()
+}
+
+/// The filter is normally next to the app. During development only the
+/// release workspace build may exist, so fall back to it.
+fn filter_dll() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let direct = dir.join(camcam_vcam_shm::FILTER_DLL_NAME);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let release = dir
+        .parent()?
+        .join("release")
+        .join(camcam_vcam_shm::FILTER_DLL_NAME);
+    release.exists().then_some(release)
 }
 
 pub fn is_registered() -> bool {
@@ -91,14 +105,13 @@ fn call_export(path: &Path, register: bool) -> Result<(), String> {
 /// Installs and registers the virtual camera for the current user.
 /// Returns a hint when running apps must be restarted to see the new build.
 pub fn register() -> Result<Option<String>, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let built = exe.with_file_name(camcam_vcam_shm::FILTER_DLL_NAME);
-    let bytes = std::fs::read(&built).map_err(|_| {
+    let built = filter_dll().ok_or_else(|| {
         format!(
             "{} was not found next to the app; build the workspace first",
             camcam_vcam_shm::FILTER_DLL_NAME
         )
     })?;
+    let bytes = std::fs::read(&built).map_err(|error| format!("{}: {error}", built.display()))?;
 
     let dir = vcam_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;

@@ -1,5 +1,5 @@
 //! CamCam virtual camera for Windows: an in-process COM server that
-//! exposes a DirectShow video capture source ("CamCam Virtual Camera").
+//! exposes a DirectShow video capture source ("CamCam").
 //! Applications that list DirectShow cameras load this DLL and receive the
 //! frames CamCam publishes through `camcam-vcam-shm`.
 //!

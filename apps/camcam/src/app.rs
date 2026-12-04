@@ -9,6 +9,7 @@ use camcam_capture::LiveView;
 use camcam_core::{Frame, PipelineConfig, UpscaleMode};
 use camcam_gpu::GpuPipeline;
 use camcam_pipeline::Processor;
+use raw_window_handle::HasWindowHandle;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Id, Layout, Margin, Rect, Sense,
     Stroke, StrokeKind, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
@@ -16,6 +17,7 @@ use egui::{
 
 use crate::theme::{self, Icon};
 use crate::vcam;
+use crate::{autostart, tray};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -89,6 +91,9 @@ struct Saved {
     compare: bool,
     start_paused: bool,
     publish: bool,
+    start_minimized: bool,
+    close_to_tray: bool,
+    auto_register: bool,
 }
 
 impl Default for Saved {
@@ -98,6 +103,9 @@ impl Default for Saved {
             compare: true,
             start_paused: false,
             publish: false,
+            start_minimized: true,
+            close_to_tray: true,
+            auto_register: true,
         }
     }
 }
@@ -135,6 +143,14 @@ pub struct CamCamApp {
     probe_rx: Option<Receiver<camcam_capture::ProbeResult>>,
     probe_last: Instant,
     worker_demand: bool,
+    tray: Option<tray::Tray>,
+    autostart: bool,
+    start_minimized: bool,
+    close_to_tray: bool,
+    auto_register: bool,
+    hidden: bool,
+    quitting: bool,
+    boot_hides: u8,
     toast: Option<(String, f64)>,
     snapshot: Option<PathBuf>,
     settings_path: PathBuf,
@@ -143,7 +159,11 @@ pub struct CamCamApp {
 }
 
 impl CamCamApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_hidden: bool,
+        icon: Arc<egui::IconData>,
+    ) -> Self {
         theme::install(&cc.egui_ctx);
 
         let settings_path = settings_path();
@@ -152,7 +172,34 @@ impl CamCamApp {
             .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
             .unwrap_or_default();
 
-        let registered = vcam::is_registered();
+        let autostart = autostart::is_enabled();
+        let tray = match tray::install(&icon, autostart) {
+            Ok(tray) => {
+                tray::bind(&cc.egui_ctx);
+                tray::spawn_listener();
+                Some(tray)
+            }
+            Err(error) => {
+                eprintln!("[tray] {error}");
+                None
+            }
+        };
+
+        let dll_available = vcam::dll_available();
+        let mut registered = vcam::is_registered();
+        let mut vcam_hint = None;
+        if saved.auto_register && dll_available {
+            match vcam::register() {
+                Ok(hint) => {
+                    registered = true;
+                    vcam_hint = hint;
+                }
+                Err(error) => {
+                    vcam_hint = Some(format!("Virtual camera registration failed: {error}"));
+                }
+            }
+        }
+
         let (sink, vcam_error) = match vcam::Output::open() {
             Ok(output) => (Some(Arc::new(Mutex::new(output))), None),
             Err(error) => (None, Some(error)),
@@ -167,6 +214,7 @@ impl CamCamApp {
             let _ = cmd_tx.send(WorkerCmd::Publish(true));
         }
 
+        let hidden = start_hidden && tray.is_some();
         let mut app = Self {
             tab: Tab::Preview,
             cfg: saved.config.clone(),
@@ -191,15 +239,23 @@ impl CamCamApp {
             start_paused: saved.start_paused,
             publish,
             registered,
-            dll_available: vcam::dll_available(),
+            dll_available,
             vcam_ready,
             vcam_error,
-            vcam_hint: None,
+            vcam_hint,
             probe: camcam_capture::ProbeResult::default(),
             probing: false,
             probe_rx: None,
             probe_last: Instant::now() - std::time::Duration::from_secs(10),
             worker_demand: true,
+            tray,
+            autostart,
+            start_minimized: saved.start_minimized,
+            close_to_tray: saved.close_to_tray,
+            auto_register: saved.auto_register,
+            hidden,
+            quitting: false,
+            boot_hides: if hidden { 2 } else { 0 },
             toast: None,
             snapshot: None,
             settings_path,
@@ -208,6 +264,26 @@ impl CamCamApp {
         };
         app.start_probe(&cc.egui_ctx);
         app
+    }
+
+    fn apply_autostart(&mut self, enabled: bool, ctx: &egui::Context) {
+        match autostart::set_enabled(enabled, self.start_minimized) {
+            Ok(()) => {
+                self.autostart = enabled;
+                if let Some(tray) = &self.tray {
+                    tray.set_autostart_checked(enabled);
+                }
+                self.set_toast(
+                    ctx,
+                    if enabled {
+                        "CamCam will start with Windows"
+                    } else {
+                        "Auto-start disabled"
+                    },
+                );
+            }
+            Err(error) => self.set_toast(ctx, format!("Auto-start failed: {error}")),
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -287,7 +363,7 @@ impl CamCamApp {
     }
 
     fn sync_demand(&mut self) {
-        let demand = self.tab == Tab::Preview;
+        let demand = self.tab == Tab::Preview && !self.hidden;
         if demand != self.worker_demand {
             self.worker_demand = demand;
             let _ = self.cmd_tx.send(WorkerCmd::Active(demand));
@@ -354,6 +430,9 @@ impl CamCamApp {
             compare: self.compare,
             start_paused: self.start_paused,
             publish: self.publish,
+            start_minimized: self.start_minimized,
+            close_to_tray: self.close_to_tray,
+            auto_register: self.auto_register,
         };
         let json = serde_json::to_string(&saved).unwrap_or_default();
         if json != self.saved_json && self.save_deadline.is_none() {
@@ -402,7 +481,12 @@ impl CamCamApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::window_button(ui, Icon::Close, true).clicked() {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if self.close_to_tray && self.tray.is_some() && !self.quitting {
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        self.hidden = true;
+                    } else {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
                 }
                 let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 let icon = if maximized { Icon::Restore } else { Icon::Maximize };
@@ -1137,7 +1221,7 @@ impl CamCamApp {
                 });
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new("CamCam Virtual Camera").font(theme::bold(14.0)),
+                    egui::RichText::new("CamCam").font(theme::bold(14.0)),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -1177,10 +1261,11 @@ impl CamCamApp {
                             match vcam::unregister() {
                                 Ok(()) => {
                                     self.registered = false;
+                                    self.auto_register = false;
                                     self.publish = false;
                                     self.vcam_hint = None;
                                     let _ = self.cmd_tx.send(WorkerCmd::Publish(false));
-                                    self.set_toast(ctx, "CamCam Virtual Camera unregistered");
+                                    self.set_toast(ctx, "CamCam camera unregistered");
                                 }
                                 Err(error) => {
                                     self.set_toast(ctx, format!("Unregister failed: {error}"))
@@ -1201,7 +1286,7 @@ impl CamCamApp {
                                 self.publish = true;
                                 self.vcam_hint = hint;
                                 let _ = self.cmd_tx.send(WorkerCmd::Publish(true));
-                                self.set_toast(ctx, "Registered CamCam Virtual Camera");
+                                self.set_toast(ctx, "Registered the CamCam camera");
                             }
                             Err(error) => {
                                 self.set_toast(ctx, format!("Registration failed: {error}"))
@@ -1227,7 +1312,7 @@ impl CamCamApp {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Pick “CamCam Virtual Camera” in your video app. Apps that were open before registration need a restart.",
+                        "Pick “CamCam” in your video app. Apps that were open before registration need a restart.",
                     )
                     .size(10.5)
                     .color(theme::MUTED),
@@ -1313,6 +1398,14 @@ impl CamCamApp {
         }
     }
 
+    fn tray_error_text(&self) -> Option<String> {
+        if self.tray.is_none() {
+            Some("Tray icon unavailable; close will quit the app.".to_owned())
+        } else {
+            None
+        }
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         page_header(
             ui,
@@ -1349,6 +1442,71 @@ impl CamCamApp {
                         .color(theme::MUTED),
                 );
             });
+        });
+
+        ui.add_space(12.0);
+        theme::inset_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            theme::section_label(ui, "Windows");
+            ui.add_space(4.0);
+            ui.columns(2, |cols| {
+                let autostart_before = self.autostart;
+                theme::switch_row(&mut cols[0], "Start with Windows", &mut self.autostart);
+                if self.autostart != autostart_before {
+                    self.apply_autostart(self.autostart, ctx);
+                }
+
+                let minimized_before = self.start_minimized;
+                theme::switch_row(
+                    &mut cols[1],
+                    "Start minimized to tray",
+                    &mut self.start_minimized,
+                );
+                if self.start_minimized != minimized_before && self.autostart {
+                    match autostart::set_enabled(true, self.start_minimized) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            self.start_minimized = minimized_before;
+                            self.set_toast(ctx, format!("Auto-start failed: {error}"));
+                        }
+                    }
+                }
+
+                theme::switch_row(&mut cols[0], "Close to tray", &mut self.close_to_tray);
+                let keep_before = self.auto_register;
+                theme::switch_row(
+                    &mut cols[1],
+                    "Keep camera registered",
+                    &mut self.auto_register,
+                );
+                if !keep_before && self.auto_register && !self.registered && self.dll_available {
+                    match vcam::register() {
+                        Ok(hint) => {
+                            self.registered = true;
+                            self.publish = true;
+                            self.vcam_hint = hint;
+                            let _ = self.cmd_tx.send(WorkerCmd::Publish(true));
+                            self.set_toast(ctx, "Registered the CamCam camera");
+                        }
+                        Err(error) => {
+                            self.auto_register = false;
+                            self.set_toast(ctx, format!("Registration failed: {error}"));
+                        }
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Closing the window keeps CamCam in the notification area while the virtual camera stays available. Left-click the tray icon to reopen; right-click for the menu.",
+                )
+                .size(11.0)
+                .color(theme::MUTED),
+            );
+            if let Some(error) = self.tray_error_text() {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(error).size(10.5).color(theme::RED));
+            }
         });
 
         ui.add_space(12.0);
@@ -1439,7 +1597,41 @@ impl CamCamApp {
 }
 
 impl eframe::App for CamCamApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if tray::take_quit() {
+            self.quitting = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+        if let Ok(handle) = frame.window_handle() {
+            if let raw_window_handle::RawWindowHandle::Win32(win32) = handle.as_raw() {
+                tray::set_hwnd(win32.hwnd.get());
+            }
+        }
+        if self.hidden && tray::take_show() {
+            self.hidden = false;
+            ctx.request_repaint();
+        }
+        if self.hidden && self.boot_hides > 0 {
+            self.boot_hides -= 1;
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        let autostart_enabled = autostart::is_enabled();
+        if autostart_enabled != self.autostart {
+            self.autostart = autostart_enabled;
+            if let Some(tray) = &self.tray {
+                tray.set_autostart_checked(autostart_enabled);
+            }
+        }
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested
+            && !self.quitting
+            && self.close_to_tray
+            && self.tray.is_some()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.hidden = true;
+        }
         self.poll_worker(ctx);
         self.poll_probe(ctx);
         if !self.probing && self.probe_last.elapsed() >= std::time::Duration::from_secs(2) {
@@ -1505,7 +1697,11 @@ impl eframe::App for CamCamApp {
         self.persist_tick();
         self.toast_overlay(ctx);
         self.sync_demand();
-        ctx.request_repaint_after(Duration::from_millis(100));
+        ctx.request_repaint_after(match (self.hidden, self.boot_hides) {
+            (false, _) => Duration::from_millis(100),
+            (true, 0) => Duration::from_millis(400),
+            (true, _) => Duration::from_millis(16),
+        });
     }
 }
 

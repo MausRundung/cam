@@ -3,7 +3,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
+mod instance;
 mod theme;
+mod tray;
 mod vcam;
 
 use std::sync::Arc;
@@ -75,13 +78,20 @@ fn blend(base: [u8; 3], tint: [u8; 3], amount: f32) -> [u8; 3] {
 }
 
 fn main() -> eframe::Result<()> {
+    if !instance::claim_primary() {
+        return Ok(());
+    }
+    let start_hidden = std::env::args().any(|arg| arg == "--minimized");
+    let icon = window_icon();
+
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([1180.0, 800.0])
         .with_min_inner_size([1000.0, 680.0])
         .with_title("CamCam")
         .with_decorations(false)
         .with_app_id("camcam")
-        .with_icon(window_icon());
+        .with_visible(!start_hidden)
+        .with_icon(icon.clone());
 
     let options = eframe::NativeOptions {
         viewport,
@@ -91,6 +101,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "CamCam",
         options,
-        Box::new(|cc| Ok(Box::new(app::CamCamApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::CamCamApp::new(cc, start_hidden, icon.clone())))),
     )
 }

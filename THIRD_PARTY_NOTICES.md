@@ -12,3 +12,9 @@ each crate as `LICENSE-GIMBLY`.
 
 `apps/camcam/assets/icons` contains Phosphor Icons (MIT). See the license file
 in that directory.
+
+## windows-capture
+
+Screen and window capture uses the
+[windows-capture](https://github.com/NiiightmareXD/windows-capture) crate
+(MIT, Copyright (c) NiiightmareXD).

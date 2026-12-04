@@ -1,71 +1,84 @@
-//! CamCam app icon drawn in code, so the window, tray and installer all show
-//! the same mark without shipping image assets.
+//! CamCam brand mark, rasterized from the supplied logo artwork so the
+//! window, tray, installer and shortcuts all show the same icon.
 
-/// Renders the icon at `size` pixels square as RGBA, with a rounded-square
-/// alpha mask. Geometry is designed at 256 px and scaled with `size`.
-pub fn logo_rgba(size: usize) -> (Vec<u8>, u32, u32) {
-    let mut rgba = vec![0u8; size * size * 4];
-    let scale = size as f32 / 256.0;
-    let half = size as f32 / 2.0;
-    let reach = half - 5.0 * scale;
-    let corner = 54.0 * scale;
-    for y in 0..size {
-        for x in 0..size {
-            let px = x as f32 + 0.5 - half;
-            let py = y as f32 + 0.5 - half;
-            let qx = px.abs() - (reach - corner);
-            let qy = py.abs() - (reach - corner);
-            let outside = qx.max(0.0).hypot(qy.max(0.0));
-            let inside = qx.max(qy).min(0.0);
-            let distance = outside + inside - corner;
-            let coverage = (0.75 * scale - distance).clamp(0.0, 1.0);
-            if coverage <= 0.0 {
-                continue;
-            }
+use std::io::Cursor;
+use std::sync::OnceLock;
 
-            let radial = (px * px + py * py).sqrt();
-            let mut color = [0x14u8, 0x14, 0x16];
-            let ring = (1.0 - (radial - 74.0 * scale).abs() / (8.0 * scale)).clamp(0.0, 1.0);
-            if ring > 0.0 {
-                color = blend(color, [0xDE, 0x00, 0x78], ring);
-            }
-            if radial < 27.0 * scale {
-                color = [0x37, 0x58, 0xFF];
-            } else if radial < 31.0 * scale {
-                let edge = (31.0 * scale - radial) / (4.0 * scale);
-                color = blend([0x14, 0x14, 0x16], [0x37, 0x58, 0xFF], edge);
-            }
-            let glint = if (px + 26.0 * scale).hypot(py + 26.0 * scale) < 7.0 * scale {
-                0.85
-            } else {
-                0.0
-            };
-            if glint > 0.0 {
-                color = blend(color, [0xF4, 0xF4, 0xF5], glint);
-            }
+const LOGO_PNG: &[u8] = include_bytes!("../assets/logo.png");
 
-            let i = (y * size + x) * 4;
-            rgba[i] = color[0];
-            rgba[i + 1] = color[1];
-            rgba[i + 2] = color[2];
-            rgba[i + 3] = (coverage * 255.0) as u8;
-        }
-    }
-    (rgba, size as u32, size as u32)
+struct Source {
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
 }
 
-fn blend(base: [u8; 3], tint: [u8; 3], amount: f32) -> [u8; 3] {
-    let amount = amount.clamp(0.0, 1.0);
-    let mix = |a: u8, b: u8| {
-        (a as f32 * (1.0 - amount) + b as f32 * amount)
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    [
-        mix(base[0], tint[0]),
-        mix(base[1], tint[1]),
-        mix(base[2], tint[2]),
-    ]
+fn source() -> &'static Source {
+    static SOURCE: OnceLock<Source> = OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let decoder = png::Decoder::new(Cursor::new(LOGO_PNG));
+        let mut reader = decoder.read_info().expect("embedded logo header");
+        let mut rgba = vec![0; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut rgba)
+            .expect("embedded logo pixels");
+        assert_eq!(info.color_type, png::ColorType::Rgba, "logo must be RGBA");
+        rgba.truncate(info.buffer_size());
+        Source {
+            width: info.width as usize,
+            height: info.height as usize,
+            rgba,
+        }
+    })
+}
+
+/// Renders the mark at `size` pixels square as straight-alpha RGBA. Every
+/// output pixel averages the source area it covers, so small sizes stay
+/// antialiased without a resampling dependency.
+pub fn logo_rgba(size: usize) -> (Vec<u8>, u32, u32) {
+    let size = size.max(1);
+    let src = source();
+    let mut out = vec![0u8; size * size * 4];
+    for oy in 0..size {
+        let y0 = oy as f64 * src.height as f64 / size as f64;
+        let y1 = (oy + 1) as f64 * src.height as f64 / size as f64;
+        for ox in 0..size {
+            let x0 = ox as f64 * src.width as f64 / size as f64;
+            let x1 = (ox + 1) as f64 * src.width as f64 / size as f64;
+            let mut weight_sum = 0.0;
+            let mut alpha_sum = 0.0;
+            let mut color = [0.0f64; 3];
+            for sy in y0.floor() as usize..(y1.ceil() as usize).min(src.height) {
+                let wy = (y1.min(sy as f64 + 1.0) - y0.max(sy as f64)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                for sx in x0.floor() as usize..(x1.ceil() as usize).min(src.width) {
+                    let wx = (x1.min(sx as f64 + 1.0) - x0.max(sx as f64)).max(0.0);
+                    if wx <= 0.0 {
+                        continue;
+                    }
+                    let weight = wx * wy;
+                    let i = (sy * src.width + sx) * 4;
+                    let alpha = f64::from(src.rgba[i + 3]);
+                    weight_sum += weight;
+                    alpha_sum += alpha * weight;
+                    for channel in 0..3 {
+                        color[channel] += f64::from(src.rgba[i + channel]) * alpha * weight;
+                    }
+                }
+            }
+            let o = (oy * size + ox) * 4;
+            if alpha_sum > 0.0 {
+                for channel in 0..3 {
+                    out[o + channel] = (color[channel] / alpha_sum).round() as u8;
+                }
+            }
+            if weight_sum > 0.0 {
+                out[o + 3] = (alpha_sum / weight_sum).round() as u8;
+            }
+        }
+    }
+    (out, size as u32, size as u32)
 }
 
 /// Encodes the icon as a multi-size `.ico`. Entries below 256 px are stored as

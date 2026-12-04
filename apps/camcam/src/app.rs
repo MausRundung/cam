@@ -648,12 +648,11 @@ impl CamCamApp {
     }
 
     fn rail_camera(&self, ui: &mut egui::Ui) {
-        let (detail, color) = if self.probing {
-            ("Scanning USB…", theme::AMBER)
-        } else if self.probe.accessible {
-            ("USB · PTP visible", theme::GREEN)
+        let searching = !self.probe.accessible;
+        let (detail, color) = if searching {
+            ("Searching", theme::AMBER)
         } else {
-            ("Not on USB", theme::AMBER)
+            ("USB · PTP visible", theme::GREEN)
         };
 
         theme::inset_frame().show(ui, |ui| {
@@ -665,7 +664,12 @@ impl CamCamApp {
                 ui.add_space(2.0);
                 ui.vertical(|ui| {
                     ui.label(egui::RichText::new("Canon EOS 1300D").size(11.5).color(theme::INK));
-                    ui.label(egui::RichText::new(detail).size(10.0).color(color));
+                    ui.horizontal(|ui| {
+                        if searching {
+                            ui.add(egui::Spinner::new().size(10.0).color(color));
+                        }
+                        ui.label(egui::RichText::new(detail).size(10.0).color(color));
+                    });
                 });
             });
         });

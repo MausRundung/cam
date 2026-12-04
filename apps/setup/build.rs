@@ -4,9 +4,24 @@
 use std::fs;
 use std::path::PathBuf;
 
+const ICON_SIZES: &[usize] = &[16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../../crates/brand/src/lib.rs");
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let icon = out.join("camcam.ico");
+        fs::write(&icon, camcam_brand::ico_bytes(ICON_SIZES)).expect("write icon");
+        let mut res = winresource::WindowsResource::new();
+        res.set_icon(icon.to_str().expect("icon path"));
+        res.set("ProductName", "CamCam");
+        res.set("FileDescription", "CamCam Setup");
+        res.set("CompanyName", "Jansky Design");
+        res.set("LegalCopyright", "MIT License");
+        res.compile().expect("compile Windows resources");
+    }
     // OUT_DIR is target/<profile>/build/camcam-setup-<hash>/out.
     let profile_dir = out
         .ancestors()

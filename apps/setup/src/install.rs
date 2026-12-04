@@ -27,7 +27,7 @@ const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\CamCam";
 const VIDEO_INPUT_CATEGORY: &str = "{860BB310-5D01-11D0-BD3B-00A0C911CE86}";
 const APP_EXE_NAME: &str = "camcam.exe";
-const ICON_NAME: &str = "camcam.ico";
+const ICON_PREFIX: &str = "camcam-";
 const UNINSTALLER_NAME: &str = "uninstall.exe";
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -65,10 +65,6 @@ pub fn installed_exe() -> PathBuf {
     install_dir().join(APP_EXE_NAME)
 }
 
-pub fn installed_icon() -> PathBuf {
-    install_dir().join(ICON_NAME)
-}
-
 pub fn is_installed() -> bool {
     installed_exe().is_file()
 }
@@ -99,12 +95,15 @@ pub fn install(options: &Options) -> Result<Outcome, String> {
     write_file(&dll, FILTER_DLL)
         .map_err(|error| format!("cannot write {}: {error}", dll.display()))?;
 
-    let icon = installed_icon();
-    write_file(
-        &icon,
-        &camcam_brand::ico_bytes(&[16, 24, 32, 48, 64, 128, 256]),
-    )
-    .map_err(|error| format!("cannot write {}: {error}", icon.display()))?;
+    // The icon file name carries its content hash so Explorer cannot keep
+    // serving a stale cached icon across updates.
+    let icon_bytes = camcam_brand::ico_bytes(&[16, 20, 24, 32, 40, 48, 64, 96, 128, 256]);
+    let icon_name = format!("{ICON_PREFIX}{:08x}.ico", content_hash(&icon_bytes));
+    remove_stale_icons(&dir, &icon_name);
+    let icon = dir.join(&icon_name);
+    write_file(&icon, &icon_bytes)
+        .map_err(|error| format!("cannot write {}: {error}", icon.display()))?;
+    notify_shell(&icon);
 
     let mut warnings = Vec::new();
     let uninstaller = dir.join(UNINSTALLER_NAME);
@@ -200,7 +199,9 @@ pub fn uninstall() -> Result<Vec<String>, String> {
         known_folder(&FOLDERID_Programs),
     ] {
         if let Ok(folder) = folder {
-            let _ = std::fs::remove_file(folder.join("CamCam.lnk"));
+            let link = folder.join("CamCam.lnk");
+            let _ = std::fs::remove_file(&link);
+            notify_shell(&link);
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -314,7 +315,51 @@ fn create_shortcut(
         file.Save(&HSTRING::from(link_path), true)
             .map_err(|error| error.to_string())?;
     }
+    notify_shell(link_path);
     Ok(())
+}
+
+/// Asks Explorer to re-read one shell item instead of trusting its cache.
+fn notify_shell(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SHCNE_UPDATEITEM, SHCNF_PATHW, SHChangeNotify};
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: the API only reads the NUL-terminated path for this call.
+    unsafe {
+        SHChangeNotify(
+            SHCNE_UPDATEITEM,
+            SHCNF_PATHW,
+            Some(wide.as_ptr() as *const c_void),
+            None,
+        );
+    }
+}
+
+fn content_hash(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn remove_stale_icons(dir: &Path, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let ours = name == "camcam.ico"
+            || (name.starts_with(ICON_PREFIX) && name.ends_with(".ico"));
+        if ours && name != keep {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn register_filter(dll: &Path) -> Result<(), String> {
@@ -410,11 +455,16 @@ fn write_uninstall_entry(dir: &Path, icon: &Path, uninstaller: &Path) -> Result<
         Some("QuietUninstallString"),
         &format!("\"{}\" --uninstall --silent", uninstaller.display()),
     )?;
-    let size_kb = [APP_EXE_NAME, FILTER_DLL_NAME, ICON_NAME, UNINSTALLER_NAME]
-        .iter()
-        .filter_map(|name| std::fs::metadata(dir.join(name)).ok())
-        .map(|meta| meta.len())
-        .sum::<u64>()
+    let size_kb = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len())
+                .sum::<u64>()
+        })
+        .unwrap_or(0)
         / 1024;
     set_dword(UNINSTALL_KEY, "EstimatedSize", size_kb as u32)?;
     set_dword(UNINSTALL_KEY, "NoModify", 1)?;

@@ -41,6 +41,7 @@ eframe = { version = "0.32", default-features = false, features = ["glow", "defa
 nusb = "0.1"
 rayon = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+winresource = "0.1"
 
 [profile.dev]
 opt-level = 1

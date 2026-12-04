@@ -9,6 +9,10 @@ description = "CamCam — clean-room EOS live view with real-time denoise and up
 name = "camcam"
 path = "src/main.rs"
 
+[build-dependencies]
+camcam-brand.workspace = true
+winresource.workspace = true
+
 [dependencies]
 camcam-core.workspace = true
 camcam-pipeline.workspace = true

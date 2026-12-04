@@ -623,6 +623,40 @@ pub fn primary_button_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Respon
     response
 }
 
+/// Paired header action with a fixed footprint, so a primary button and a
+/// toggle render at identical dimensions regardless of label length.
+pub fn action_button(ui: &mut Ui, label: &str, primary: bool, active: bool) -> Response {
+    let text_color = if primary || active { BG } else { INK };
+    let galley = button_galley(ui, label, text_color);
+    let (rect, response) = ui.allocate_exact_size(vec2(88.0, 30.0), Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let fill = if primary {
+        if hovered { Color32::WHITE } else { INK }
+    } else if active {
+        ACCENT
+    } else if hovered {
+        Color32::from_rgb(0x27, 0x27, 0x2C)
+    } else {
+        SURFACE_HI
+    };
+    let stroke = if primary || active {
+        Stroke::NONE
+    } else {
+        Stroke::new(1.0_f32, BORDER)
+    };
+    painter.rect(rect, CornerRadius::same(6), fill, stroke, StrokeKind::Inside);
+    painter.galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        text_color,
+    );
+    response
+}
+
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     let galley = button_galley(ui, label, INK);
     let size = vec2(galley.size().x + 22.0, 30.0);

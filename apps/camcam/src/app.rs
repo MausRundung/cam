@@ -702,10 +702,10 @@ impl CamCamApp {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if self.paused { "Resume" } else { "Pause" };
-                        if theme::primary_button(ui, label).clicked() {
+                        if theme::action_button(ui, label, true, false).clicked() {
                             self.set_paused(!self.paused);
                         }
-                        if theme::chip_button_active(ui, "Compare", self.compare).clicked() {
+                        if theme::action_button(ui, "Compare", false, self.compare).clicked() {
                             self.compare = !self.compare;
                         }
                         let (status, color) = if self.paused {

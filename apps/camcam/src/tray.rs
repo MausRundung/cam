@@ -2,7 +2,6 @@
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::time::Duration;
 
 use egui::IconData;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -177,38 +176,37 @@ pub fn request_show() {
     wake();
 }
 
-/// The egui loop stops painting while the window is hidden, so tray events
-/// are consumed here instead of in `update`.
+/// Blocking receivers instead of a polling loop so an idle app never wakes
+/// just to look for tray events.
 pub fn spawn_listener() {
     std::thread::spawn(|| {
-        loop {
-            std::thread::sleep(Duration::from_millis(40));
-            while let Ok(event) = MenuEvent::receiver().try_recv() {
-                if event.id == "camcam.show" {
-                    request_show();
-                } else if event.id == "camcam.autostart" {
-                    let enabled = autostart::is_enabled();
-                    let minimized = autostart::is_minimized();
-                    let _ = autostart::set_enabled(!enabled, minimized);
-                    wake();
-                } else if event.id == "camcam.quit" {
-                    QUIT_REQUESTED.store(true, Ordering::Relaxed);
-                    request_show();
-                }
+        while let Ok(event) = MenuEvent::receiver().recv() {
+            if event.id == "camcam.show" {
+                request_show();
+            } else if event.id == "camcam.autostart" {
+                let enabled = autostart::is_enabled();
+                let minimized = autostart::is_minimized();
+                let _ = autostart::set_enabled(!enabled, minimized);
+                wake();
+            } else if event.id == "camcam.quit" {
+                QUIT_REQUESTED.store(true, Ordering::Relaxed);
+                request_show();
             }
-            while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-                match event {
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                    | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    } => request_show(),
-                    _ => {}
+        }
+    });
+    std::thread::spawn(|| {
+        while let Ok(event) = TrayIconEvent::receiver().recv() {
+            match event {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
                 }
+                | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                } => request_show(),
+                _ => {}
             }
         }
     });

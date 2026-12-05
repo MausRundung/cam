@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camcam_capture::screen::{ScreenCapture, ScreenFrame, ScreenTarget, SourceOption};
 use camcam_capture::LiveView;
@@ -164,9 +164,9 @@ pub struct CamCamApp {
     vcam_error: Option<String>,
     vcam_hint: Option<String>,
     probe: camcam_capture::ProbeResult,
-    probing: bool,
-    probe_rx: Option<Receiver<camcam_capture::ProbeResult>>,
-    probe_last: Instant,
+    scanning: bool,
+    probe_rx: Receiver<camcam_capture::ProbeResult>,
+    probe_wake: Sender<()>,
     worker_demand: bool,
     tray: Option<tray::Tray>,
     autostart: bool,
@@ -175,9 +175,10 @@ pub struct CamCamApp {
     auto_register: bool,
     hidden: bool,
     minimized: bool,
+    boot_park: u8,
     quitting: bool,
+    last_input: Instant,
     ui_visible: Arc<AtomicBool>,
-    heartbeat_ms: Arc<AtomicU64>,
     toast: Option<(String, f64)>,
     snapshot: Option<PathBuf>,
     settings_path: PathBuf,
@@ -246,6 +247,43 @@ impl CamCamApp {
         let hidden = start_hidden && tray.is_some();
         tray::set_visible(!hidden);
         let ui_visible = Arc::new(AtomicBool::new(!hidden));
+        // USB probing wakes the UI only when the EOS appears or disappears,
+        // so an idle window never repaints just to poll the bus.
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let (probe_wake_tx, probe_wake_rx) = mpsc::channel::<()>();
+        {
+            let ctx = cc.egui_ctx.clone();
+            let visible = ui_visible.clone();
+            std::thread::spawn(move || {
+                let mut last_sig = u64::MAX;
+                let mut first = true;
+                loop {
+                    let manual = if first {
+                        first = false;
+                        false
+                    } else {
+                        probe_wake_rx.recv_timeout(Duration::from_secs(2)).is_ok()
+                    };
+                    if !visible.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let result = camcam_capture::probe();
+                    let signature = if result.accessible {
+                        result.devices.len() as u64 + 1
+                    } else {
+                        0
+                    };
+                    let changed = signature != last_sig;
+                    last_sig = signature;
+                    if probe_tx.send(result).is_err() {
+                        break;
+                    }
+                    if (manual || changed) && visible.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                }
+            });
+        }
         let (cmd_tx, samples, feed_rx) = spawn_worker(
             cc.egui_ctx.clone(),
             ui_visible.clone(),
@@ -258,22 +296,6 @@ impl CamCamApp {
         );
         if publish {
             let _ = cmd_tx.send(WorkerCmd::Publish(true));
-        }
-        // A timer thread instead of delayed repaints: eframe keeps polling a
-        // hidden window forever once a delayed repaint comes due, burning a
-        // core. Immediate repaints are harmless, so gate them on visibility.
-        let heartbeat_ms = Arc::new(AtomicU64::new(500));
-        {
-            let ctx = cc.egui_ctx.clone();
-            let visible = ui_visible.clone();
-            let heartbeat_ms = heartbeat_ms.clone();
-            std::thread::spawn(move || loop {
-                let delay = heartbeat_ms.load(Ordering::Relaxed).clamp(16, 1000);
-                std::thread::sleep(Duration::from_millis(delay));
-                if visible.load(Ordering::Relaxed) {
-                    ctx.request_repaint();
-                }
-            });
         }
         let initial_tab = match std::env::var("CAMCAM_TAB").as_deref() {
             Ok("output") => Tab::Output,
@@ -324,9 +346,9 @@ impl CamCamApp {
             vcam_error,
             vcam_hint,
             probe: camcam_capture::ProbeResult::default(),
-            probing: false,
-            probe_rx: None,
-            probe_last: Instant::now() - std::time::Duration::from_secs(10),
+            scanning: false,
+            probe_rx,
+            probe_wake: probe_wake_tx,
             worker_demand: true,
             tray,
             autostart,
@@ -335,16 +357,16 @@ impl CamCamApp {
             auto_register: saved.auto_register,
             hidden,
             minimized: false,
+            boot_park: if hidden { 2 } else { 0 },
             quitting: false,
+            last_input: Instant::now(),
             ui_visible,
-            heartbeat_ms,
             toast: None,
             snapshot: None,
             settings_path,
             saved_json: serde_json::to_string(&saved).unwrap_or_default(),
             save_deadline: None,
         };
-        app.start_probe(&cc.egui_ctx);
         app.sync_screen_demand();
         if app.compose {
             let _ = app.cmd_tx.send(WorkerCmd::Compose(Some(ComposeConfig {
@@ -476,44 +498,18 @@ impl CamCamApp {
         }
     }
 
-    fn start_probe(&mut self, ctx: &egui::Context) {
-        if self.probing {
-            return;
-        }
-        self.probing = true;
-        self.probe_last = Instant::now();
-        let (tx, rx) = mpsc::channel();
-        self.probe_rx = Some(rx);
-        let ctx = ctx.clone();
-        let visible = self.ui_visible.clone();
-        std::thread::spawn(move || {
-            let result = camcam_capture::probe();
-            let _ = tx.send(result);
-            if visible.load(Ordering::Relaxed) {
-                ctx.request_repaint();
-            }
-        });
-    }
-
     fn poll_probe(&mut self, ctx: &egui::Context) {
-        let Some(rx) = self.probe_rx.take() else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(result) => {
-                let was_found = self.probe.accessible;
-                let found = result.accessible;
-                self.probe = result;
-                self.probing = false;
-                if found && !was_found {
-                    self.set_toast(ctx, "EOS PTP device detected on USB");
-                }
-            }
-            Err(TryRecvError::Empty) => {
-                self.probe_rx = Some(rx);
-            }
-            Err(TryRecvError::Disconnected) => {
-                self.probing = false;
+        let mut latest = None;
+        while let Ok(result) = self.probe_rx.try_recv() {
+            latest = Some(result);
+            self.scanning = false;
+        }
+        if let Some(result) = latest {
+            let was_found = self.probe.accessible;
+            let found = result.accessible;
+            self.probe = result;
+            if found && !was_found {
+                self.set_toast(ctx, "EOS PTP device detected on USB");
             }
         }
     }
@@ -1216,7 +1212,7 @@ fn rail_camera(&self, ui: &mut egui::Ui) {
         });
     }
 
-    fn camera_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn camera_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.label(egui::RichText::new("Camera").font(theme::bold(21.0)).color(theme::INK));
@@ -1227,11 +1223,12 @@ fn rail_camera(&self, ui: &mut egui::Ui) {
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.probing {
+                if self.scanning {
                     theme::chip(ui, "SCANNING", theme::AMBER, Some(theme::AMBER));
                 }
-                if theme::secondary_button(ui, "Rescan").clicked() && !self.probing {
-                    self.start_probe(ctx);
+                if theme::secondary_button(ui, "Rescan").clicked() && !self.scanning {
+                    self.scanning = true;
+                    let _ = self.probe_wake.send(());
                 }
             });
         });
@@ -1895,6 +1892,23 @@ fn rail_camera(&self, ui: &mut egui::Ui) {
 
 impl eframe::App for CamCamApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        // Only real interaction re-arms the spinner animation; pointer jitter
+        // while the cursor rests on the window should not keep repainting.
+        let activity = ctx.input(|i| {
+            i.pointer.delta().length() > 4.0
+                || i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerButton { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::MouseWheel { .. }
+                    )
+                })
+        });
+        if activity {
+            self.last_input = Instant::now();
+        }
         if tray::take_quit() {
             self.quitting = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1928,11 +1942,23 @@ impl eframe::App for CamCamApp {
         // minimized start; resync it and restore the parked position.
         if !self.quitting && tray::take_show() {
             self.hidden = false;
+            self.boot_park = 0;
+            self.last_input = Instant::now();
             tray::unpark();
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
+        }
+        // eframe shows the window again after its first painted frame, so a
+        // minimized start parks it off-screen; the second pass removes the
+        // taskbar tab that only appears once the window is actually shown.
+        if self.hidden && self.boot_park > 0 {
+            self.boot_park -= 1;
+            tray::park();
+            if self.boot_park > 0 {
+                ctx.request_repaint();
+            }
         }
         let autostart_enabled = autostart::is_enabled();
         if autostart_enabled != self.autostart {
@@ -1952,9 +1978,6 @@ impl eframe::App for CamCamApp {
         }
         self.poll_worker(ctx);
         self.poll_probe(ctx);
-        if !self.probing && self.probe_last.elapsed() >= std::time::Duration::from_secs(2) {
-            self.start_probe(ctx);
-        }
         self.shortcuts(ctx);
 
         egui::TopBottomPanel::top("camcam-title")
@@ -2005,7 +2028,7 @@ impl eframe::App for CamCamApp {
                         match self.tab {
                             Tab::Preview => self.preview_page(ui, ctx),
                             Tab::Processing => self.processing_page(ui, ctx),
-                            Tab::Camera => self.camera_page(ui, ctx),
+                            Tab::Camera => self.camera_page(ui),
                             Tab::Output => self.output_page(ui, ctx),
                             Tab::Settings => self.settings_page(ui, ctx),
                         }
@@ -2019,12 +2042,36 @@ impl eframe::App for CamCamApp {
         let on_screen = !self.hidden && !self.minimized;
         self.ui_visible.store(on_screen, Ordering::Relaxed);
         tray::set_visible(on_screen);
-        // Animate the searching spinner at ~10 fps only while it is on screen
-        // and focused; otherwise the plain heartbeat is enough.
-        let period = if !self.probe.accessible && focused { 100 } else { 500 };
-        self.heartbeat_ms.store(period, Ordering::Relaxed);
         self.sync_demand();
         self.sync_screen_demand();
+        self.schedule_repaint(ctx, on_screen, focused);
+    }
+}
+
+impl CamCamApp {
+    /// Repaint only for something that actually changes: the spinner while
+    /// the window is focused and in recent use, or a pending toast/save
+    /// deadline. Event handlers, probe changes and feed samples wake the UI.
+    fn schedule_repaint(&self, ctx: &egui::Context, on_screen: bool, focused: bool) {
+        if !on_screen {
+            return;
+        }
+        let mut delay = Duration::MAX;
+        let recently_active = self.last_input.elapsed() < Duration::from_secs(4);
+        if !self.probe.accessible && focused && recently_active {
+            delay = delay.min(Duration::from_millis(100));
+        }
+        if let Some((_, expiry)) = &self.toast {
+            let now = ctx.input(|i| i.time);
+            delay = delay.min(Duration::from_secs_f64((expiry - now).max(0.0)));
+        }
+        if let Some(deadline) = self.save_deadline {
+            let remaining = Duration::from_millis(450).saturating_sub(deadline.elapsed());
+            delay = delay.min(remaining);
+        }
+        if delay != Duration::MAX {
+            ctx.request_repaint_after(delay);
+        }
     }
 }
 
@@ -2069,21 +2116,24 @@ fn spawn_worker(
             let mut feed = FeedState::Idle;
             let mut last_attempt: Option<Instant> = None;
             let mut last_digest = 0u64;
+            // Idle camera: retry less and less often instead of hammering
+            // the USB/PTP stack every two seconds.
+            let mut retry = Duration::from_secs(2);
 
             while running.load(Ordering::Relaxed) {
                 if !needed.load(Ordering::Relaxed) {
                     if live.take().is_some() {
                         announce(&mut feed, FeedState::Idle);
                     }
-                    std::thread::sleep(Duration::from_millis(40));
+                    std::thread::sleep(Duration::from_millis(200));
                     continue;
                 }
                 if live.is_none() {
                     let due = last_attempt
-                        .map(|attempt| attempt.elapsed() >= Duration::from_secs(2))
+                        .map(|attempt| attempt.elapsed() >= retry)
                         .unwrap_or(true);
                     if !due {
-                        std::thread::sleep(Duration::from_millis(20));
+                        std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
                     last_attempt = Some(Instant::now());
@@ -2092,10 +2142,12 @@ fn spawn_worker(
                         Ok(view) => {
                             live = Some(view);
                             last_digest = 0;
+                            retry = Duration::from_secs(2);
                             announce(&mut feed, FeedState::Live);
                         }
                         Err(error) => {
                             announce(&mut feed, FeedState::Error(error));
+                            retry = (retry * 2).min(Duration::from_secs(4));
                             std::thread::sleep(Duration::from_millis(200));
                             continue;
                         }
@@ -2121,6 +2173,7 @@ fn spawn_worker(
                     Err(error) => {
                         live = None;
                         last_attempt = Some(Instant::now());
+                        retry = (retry * 2).min(Duration::from_secs(4));
                         announce(&mut feed, FeedState::Error(error));
                     }
                 }
@@ -2218,11 +2271,11 @@ fn spawn_worker(
             let want = !paused && (active || consumer);
             needed.store(want, Ordering::Relaxed);
             if !want {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(150));
                 continue;
             }
 
-            let (jpeg, capture_ms) = match frame_rx.recv_timeout(Duration::from_millis(100)) {
+            let (jpeg, capture_ms) = match frame_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(frame) => frame,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,

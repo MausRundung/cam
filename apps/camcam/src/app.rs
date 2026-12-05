@@ -1885,8 +1885,14 @@ impl eframe::App for CamCamApp {
                 tray::set_hwnd(win32.hwnd.get());
             }
         }
-        if self.hidden && tray::take_show() {
+        // The tray shows the window with a raw ShowWindow so the loop wakes,
+        // which leaves winit's own visibility flag stale; resync it here or
+        // every later close/minimize command is ignored.
+        if !self.quitting && tray::take_show() {
             self.hidden = false;
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
         }
         if self.hidden && self.boot_hides > 0 {

@@ -1,15 +1,18 @@
 //! Notification-area icon, menu and a listener that survives a hidden window.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::Duration;
 
 use egui::IconData;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetForegroundWindow, ShowWindow, SW_SHOW,
+    GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SW_SHOW,
 };
 
 use crate::autostart;
@@ -18,6 +21,9 @@ static UI_CTX: OnceLock<egui::Context> = OnceLock::new();
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Repainting a hidden window never completes and leaves eframe polling, so
+/// requests from other threads are dropped unless the window is on screen.
+static UI_VISIBLE: AtomicBool = AtomicBool::new(true);
 
 pub struct Tray {
     _icon: TrayIcon,
@@ -77,14 +83,89 @@ pub fn take_show() -> bool {
     SHOW_REQUESTED.swap(false, Ordering::Relaxed)
 }
 
+pub fn set_visible(visible: bool) {
+    UI_VISIBLE.store(visible, Ordering::Relaxed);
+}
+
+pub fn is_visible() -> bool {
+    UI_VISIBLE.load(Ordering::Relaxed)
+}
+
 fn wake() {
-    if let Some(ctx) = UI_CTX.get() {
-        ctx.request_repaint();
+    if is_visible() {
+        if let Some(ctx) = UI_CTX.get() {
+            ctx.request_repaint();
+        }
     }
+}
+
+/// Off-screen parking instead of hiding: winit keeps believing the window is
+/// visible, so any redraw request can always be satisfied. An actually hidden
+/// window never answers a redraw, which leaves eframe polling at full speed.
+static SAVED_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+fn park_offscreen(show: bool) {
+    let raw = MAIN_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        if show {
+            let saved = SAVED_POS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some((x, y)) = saved {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        } else {
+            let mut saved = SAVED_POS.lock().unwrap_or_else(PoisonError::into_inner);
+            if saved.is_none() {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok() {
+                    *saved = Some((rect.left, rect.top));
+                }
+            }
+            drop(saved);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                -30000,
+                -30000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        if let Ok(list) =
+            CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
+        {
+            let _ = list.HrInit();
+            let _ = if show { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) };
+        }
+    }
+}
+
+pub fn park() {
+    park_offscreen(false);
+}
+
+pub fn unpark() {
+    park_offscreen(true);
 }
 
 pub fn request_show() {
     SHOW_REQUESTED.store(true, Ordering::Relaxed);
+    UI_VISIBLE.store(true, Ordering::Relaxed);
     let raw = MAIN_HWND.load(Ordering::Relaxed);
     if raw != 0 {
         unsafe {

@@ -3,7 +3,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use camcam_capture::screen::{ScreenCapture, ScreenFrame, ScreenTarget, SourceOption};
 use camcam_capture::LiveView;
@@ -174,8 +174,10 @@ pub struct CamCamApp {
     close_to_tray: bool,
     auto_register: bool,
     hidden: bool,
+    minimized: bool,
     quitting: bool,
-    boot_hides: u8,
+    ui_visible: Arc<AtomicBool>,
+    heartbeat_ms: Arc<AtomicU64>,
     toast: Option<(String, f64)>,
     snapshot: Option<PathBuf>,
     settings_path: PathBuf,
@@ -241,7 +243,12 @@ impl CamCamApp {
         let publish = saved.publish && registered;
         let paused_flag = Arc::new(AtomicBool::new(saved.start_paused));
         let latest_screen: Arc<Mutex<Option<Arc<ScreenFrame>>>> = Arc::new(Mutex::new(None));
+        let hidden = start_hidden && tray.is_some();
+        tray::set_visible(!hidden);
+        let ui_visible = Arc::new(AtomicBool::new(!hidden));
         let (cmd_tx, samples, feed_rx) = spawn_worker(
+            cc.egui_ctx.clone(),
+            ui_visible.clone(),
             saved.config.clone(),
             sink,
             paused_flag.clone(),
@@ -252,8 +259,22 @@ impl CamCamApp {
         if publish {
             let _ = cmd_tx.send(WorkerCmd::Publish(true));
         }
-
-        let hidden = start_hidden && tray.is_some();
+        // A timer thread instead of delayed repaints: eframe keeps polling a
+        // hidden window forever once a delayed repaint comes due, burning a
+        // core. Immediate repaints are harmless, so gate them on visibility.
+        let heartbeat_ms = Arc::new(AtomicU64::new(500));
+        {
+            let ctx = cc.egui_ctx.clone();
+            let visible = ui_visible.clone();
+            let heartbeat_ms = heartbeat_ms.clone();
+            std::thread::spawn(move || loop {
+                let delay = heartbeat_ms.load(Ordering::Relaxed).clamp(16, 1000);
+                std::thread::sleep(Duration::from_millis(delay));
+                if visible.load(Ordering::Relaxed) {
+                    ctx.request_repaint();
+                }
+            });
+        }
         let initial_tab = match std::env::var("CAMCAM_TAB").as_deref() {
             Ok("output") => Tab::Output,
             Ok("processing") => Tab::Processing,
@@ -313,8 +334,10 @@ impl CamCamApp {
             close_to_tray: saved.close_to_tray,
             auto_register: saved.auto_register,
             hidden,
+            minimized: false,
             quitting: false,
-            boot_hides: if hidden { 2 } else { 0 },
+            ui_visible,
+            heartbeat_ms,
             toast: None,
             snapshot: None,
             settings_path,
@@ -330,7 +353,12 @@ impl CamCamApp {
             })));
         }
         let ctx = cc.egui_ctx.clone();
-        hotkey::spawn(paused_flag, move || ctx.request_repaint());
+        let hotkey_visible = app.ui_visible.clone();
+        hotkey::spawn(paused_flag, move || {
+            if hotkey_visible.load(Ordering::Relaxed) {
+                ctx.request_repaint();
+            }
+        });
         app
     }
 
@@ -430,8 +458,18 @@ impl CamCamApp {
         }
     }
 
+    fn begin_hide(&mut self) {
+        if self.hidden {
+            return;
+        }
+        self.hidden = true;
+        self.ui_visible.store(false, Ordering::Relaxed);
+        tray::set_visible(false);
+        tray::park();
+    }
+
     fn sync_demand(&mut self) {
-        let demand = self.tab == Tab::Preview && !self.hidden;
+        let demand = self.tab == Tab::Preview && self.ui_visible.load(Ordering::Relaxed);
         if demand != self.worker_demand {
             self.worker_demand = demand;
             let _ = self.cmd_tx.send(WorkerCmd::Active(demand));
@@ -447,10 +485,13 @@ impl CamCamApp {
         let (tx, rx) = mpsc::channel();
         self.probe_rx = Some(rx);
         let ctx = ctx.clone();
+        let visible = self.ui_visible.clone();
         std::thread::spawn(move || {
             let result = camcam_capture::probe();
             let _ = tx.send(result);
-            ctx.request_repaint();
+            if visible.load(Ordering::Relaxed) {
+                ctx.request_repaint();
+            }
         });
     }
 
@@ -599,8 +640,7 @@ impl CamCamApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::window_button(ui, Icon::Close, true).clicked() {
                     if self.close_to_tray && self.tray.is_some() && !self.quitting {
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-                        self.hidden = true;
+                        self.begin_hide();
                     } else {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
@@ -660,8 +700,6 @@ fn paint_spinner(ui: &egui::Ui, rect: Rect, color: Color32) {
     }
     ui.painter()
         .add(egui::Shape::line(points, Stroke::new(1.4_f32, color)));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(40));
 }
 
 fn rail_camera(&self, ui: &mut egui::Ui) {
@@ -1885,19 +1923,16 @@ impl eframe::App for CamCamApp {
                 tray::set_hwnd(win32.hwnd.get());
             }
         }
-        // The tray shows the window with a raw ShowWindow so the loop wakes,
-        // which leaves winit's own visibility flag stale; resync it here or
-        // every later close/minimize command is ignored.
+        // The tray un-hides the native window with a raw ShowWindow so the
+        // loop wakes, but winit's visibility flag can still be false after a
+        // minimized start; resync it and restore the parked position.
         if !self.quitting && tray::take_show() {
             self.hidden = false;
+            tray::unpark();
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
             ctx.request_repaint();
-        }
-        if self.hidden && self.boot_hides > 0 {
-            self.boot_hides -= 1;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
         let autostart_enabled = autostart::is_enabled();
         if autostart_enabled != self.autostart {
@@ -1913,8 +1948,7 @@ impl eframe::App for CamCamApp {
             && self.tray.is_some()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-            self.hidden = true;
+            self.begin_hide();
         }
         self.poll_worker(ctx);
         self.poll_probe(ctx);
@@ -1980,17 +2014,23 @@ impl eframe::App for CamCamApp {
 
         self.persist_tick();
         self.toast_overlay(ctx);
+        self.minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let on_screen = !self.hidden && !self.minimized;
+        self.ui_visible.store(on_screen, Ordering::Relaxed);
+        tray::set_visible(on_screen);
+        // Animate the searching spinner at ~10 fps only while it is on screen
+        // and focused; otherwise the plain heartbeat is enough.
+        let period = if !self.probe.accessible && focused { 100 } else { 500 };
+        self.heartbeat_ms.store(period, Ordering::Relaxed);
         self.sync_demand();
         self.sync_screen_demand();
-        ctx.request_repaint_after(match (self.hidden, self.boot_hides) {
-            (false, _) => Duration::from_millis(100),
-            (true, 0) => Duration::from_millis(400),
-            (true, _) => Duration::from_millis(16),
-        });
     }
 }
 
 fn spawn_worker(
+    ctx: egui::Context,
+    ui_visible: Arc<AtomicBool>,
     config: PipelineConfig,
     vcam: Option<Arc<Mutex<vcam::Output>>>,
     paused: Arc<AtomicBool>,
@@ -2013,11 +2053,16 @@ fn spawn_worker(
         let feed_tx = feed_tx.clone();
         let needed = needed.clone();
         let running = running.clone();
+        let feed_ctx = ctx.clone();
+        let feed_visible = ui_visible.clone();
         std::thread::spawn(move || {
             let announce = |feed: &mut FeedState, next: FeedState| {
                 if *feed != next {
                     *feed = next.clone();
                     let _ = feed_tx.send(next);
+                    if feed_visible.load(Ordering::Relaxed) {
+                        feed_ctx.request_repaint();
+                    }
                 }
             };
             let mut live: Option<LiveView> = None;
@@ -2257,7 +2302,13 @@ fn spawn_worker(
                 backend: backend.clone(),
             };
             match sample_tx.try_send(sample) {
-                Ok(()) => {}
+                Ok(()) => {
+                    // Drive the preview at the feed rate; the idle loop no
+                    // longer polls on a timer.
+                    if ui_visible.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                }
                 Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Disconnected(_)) => break,
             }

@@ -33,12 +33,18 @@ jobs:
         run: cargo build --release --locked -p camcam-setup
         env:
           RUSTFLAGS: "-C target-cpu=x86-64-v2"
+          CAMCAM_PAYLOAD_DIR: ${{ github.workspace }}/target/release
+          CAMCAM_REQUIRE_PAYLOAD: "1"
 
       - name: Stage installer
         shell: bash
         run: |
           mkdir -p dist
           cp target/release/camcam-setup.exe dist/CamCamSetup.exe
+          size=$(stat -c%s dist/CamCamSetup.exe)
+          echo "CamCamSetup.exe: $size bytes"
+          # A payload-less setup is ~5 MB; the embedded app and filter add ~14 MB.
+          [ "$size" -gt 15000000 ] || { echo "installer payload missing"; exit 1; }
 
       - name: Publish GitHub release
         shell: bash

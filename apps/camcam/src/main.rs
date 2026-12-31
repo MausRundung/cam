@@ -25,7 +25,12 @@ fn main() -> eframe::Result<()> {
     if !instance::claim_primary() {
         return Ok(());
     }
-    let start_hidden = std::env::args().any(|arg| arg == "--minimized");
+    let start_hidden = std::env::args().skip(1).any(|arg| {
+        matches!(
+            arg.trim().to_ascii_lowercase().as_str(),
+            "/minimize" | "/minimized" | "--tray" | "--minimize" | "--minimized"
+        )
+    });
     let icon = window_icon();
 
     let viewport = egui::ViewportBuilder::default()
@@ -33,8 +38,8 @@ fn main() -> eframe::Result<()> {
         .with_min_inner_size([1000.0, 680.0])
         .with_title("Cam | JD")
         .with_decorations(false)
+        .with_active(false)
         .with_app_id("camcam")
-        .with_visible(!start_hidden)
         .with_icon(icon.clone());
 
     let options = eframe::NativeOptions {

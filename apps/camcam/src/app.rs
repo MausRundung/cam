@@ -176,6 +176,7 @@ pub struct CamCamApp {
     hidden: bool,
     minimized: bool,
     boot_park: u8,
+    front_frames: u8,
     quitting: bool,
     last_input: Instant,
     ui_visible: Arc<AtomicBool>,
@@ -358,6 +359,9 @@ impl CamCamApp {
             hidden,
             minimized: false,
             boot_park: if hidden { 2 } else { 0 },
+            // eframe's first present shows the window without activating it;
+            // raise it from the second frame, once the first frame is painted.
+            front_frames: if hidden { 0 } else { 2 },
             quitting: false,
             last_input: Instant::now(),
             ui_visible,
@@ -1943,6 +1947,7 @@ impl eframe::App for CamCamApp {
         if !self.quitting && tray::take_show() {
             self.hidden = false;
             self.boot_park = 0;
+            self.front_frames = 0;
             self.last_input = Instant::now();
             tray::unpark();
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
@@ -1957,6 +1962,15 @@ impl eframe::App for CamCamApp {
             self.boot_park -= 1;
             tray::park();
             if self.boot_park > 0 {
+                ctx.request_repaint();
+            }
+        }
+        if self.front_frames > 0 && !self.hidden {
+            self.front_frames -= 1;
+            if self.front_frames == 0 {
+                tray::raise();
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            } else {
                 ctx.request_repaint();
             }
         }

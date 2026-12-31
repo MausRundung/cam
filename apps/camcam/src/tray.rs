@@ -10,8 +10,9 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowRect, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos,
-    ShowWindow, SW_SHOW,
+    GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, SW_SHOW,
 };
 
 use crate::autostart;
@@ -101,7 +102,32 @@ fn wake() {
 /// Off-screen parking instead of hiding: winit keeps believing the window is
 /// visible, so any redraw request can always be satisfied. An actually hidden
 /// window never answers a redraw, which leaves eframe polling at full speed.
+/// A parked window is marked as a tool window so it drops out of Alt+Tab and
+/// Task View, leaving nothing in the shell to switch to while hidden.
 static SAVED_POS: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+unsafe fn set_parked_style(hwnd: HWND, parked: bool) {
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let next = if parked {
+        (ex & !(WS_EX_APPWINDOW.0 as isize)) | WS_EX_TOOLWINDOW.0 as isize
+    } else {
+        (ex & !(WS_EX_TOOLWINDOW.0 as isize)) | WS_EX_APPWINDOW.0 as isize
+    };
+    if next != ex {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
 
 fn park_offscreen(show: bool) {
     let raw = MAIN_HWND.load(Ordering::Relaxed);
@@ -111,6 +137,7 @@ fn park_offscreen(show: bool) {
     let hwnd = HWND(raw as *mut core::ffi::c_void);
     unsafe {
         if show {
+            set_parked_style(hwnd, false);
             let saved = SAVED_POS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -144,6 +171,7 @@ fn park_offscreen(show: bool) {
                 0,
                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            set_parked_style(hwnd, true);
         }
         if let Ok(list) =
             CoCreateInstance::<_, ITaskbarList>(&TaskbarList, None, CLSCTX_INPROC_SERVER)
@@ -151,6 +179,9 @@ fn park_offscreen(show: bool) {
             let _ = list.HrInit();
             let _ = if show { list.AddTab(hwnd) } else { list.DeleteTab(hwnd) };
         }
+    }
+    if show {
+        raise();
     }
 }
 
@@ -162,17 +193,31 @@ pub fn unpark() {
     park_offscreen(true);
 }
 
+/// Shows, raises and focuses the main window.
+pub fn raise() {
+    let raw = MAIN_HWND.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 pub fn request_show() {
     SHOW_REQUESTED.store(true, Ordering::Relaxed);
     UI_VISIBLE.store(true, Ordering::Relaxed);
-    let raw = MAIN_HWND.load(Ordering::Relaxed);
-    if raw != 0 {
-        unsafe {
-            let hwnd = HWND(raw as *mut core::ffi::c_void);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-        }
-    }
     wake();
 }
 

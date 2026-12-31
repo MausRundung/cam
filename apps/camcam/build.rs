@@ -21,6 +21,9 @@ fn main() {
     res.set("ProductName", "Cam | JD");
     res.set("FileDescription", "Cam | JD");
     res.set("CompanyName", "Jansky Design");
-    res.set("LegalCopyright", "MIT License");
+    res.set(
+        "LegalCopyright",
+        "Copyright (c) 2026 Jansky Design. All rights reserved.",
+    );
     res.compile().expect("compile Windows resources");
 }

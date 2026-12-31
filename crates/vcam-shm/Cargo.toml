@@ -3,7 +3,7 @@ name = "camcam-vcam-shm"
 description = "Shared-memory frame transport between CamCam and its virtual camera"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 rayon.workspace = true

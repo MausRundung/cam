@@ -2,7 +2,7 @@
 name = "camcam-setup"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CamCam per-user installer"
 
 [[bin]]

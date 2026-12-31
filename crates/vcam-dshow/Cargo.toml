@@ -3,7 +3,7 @@ name = "camcam-vcam-dshow"
 description = "DirectShow source filter that exposes the CamCam virtual camera"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -2,7 +2,7 @@
 name = "camcam-gpu"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [dependencies]
 camcam-core.workspace = true

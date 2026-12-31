@@ -1,0 +1,54 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # x86-64-v2 keeps the installer runnable on any 64-bit Windows PC;
+      # the repo's .cargo/config.toml targets the local dev machine's CPU.
+      - name: Build app and virtual camera filter
+        run: cargo build --release --locked -p camcam -p camcam-vcam-dshow
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v2"
+
+      # Builds after the app so build.rs can embed the app and filter DLL.
+      - name: Build installer
+        run: cargo build --release --locked -p camcam-setup
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v2"
+
+      - name: Stage installer
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp target/release/camcam-setup.exe dist/CamCamSetup.exe
+
+      - name: Publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/CamCamSetup.exe --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/CamCamSetup.exe \
+              --title "Cam | JD ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi

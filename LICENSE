@@ -1,0 +1,46 @@
+PROPRIETARY LICENSE
+
+Copyright (c) 2026 Jansky Design. All rights reserved.
+
+This software, including its source code, object code, binaries, installers,
+documentation and associated files (the "Software"), is the confidential and
+proprietary property of Jansky Design ("Licensor").
+
+No license, right or interest in the Software is granted to you except the
+limited right to view the source code where it is made publicly available by
+Licensor for reference. Without the prior written permission of Licensor, you
+may not, in whole or in part:
+
+  1. copy, reproduce, publish, distribute, sublicense, sell, rent, lease or
+     otherwise make the Software or any derivative of it available to any third
+     party;
+  2. modify, adapt, translate, merge or create derivative works of the Software;
+  3. use the Software or any part of it in any product, service or commercial
+     or non-commercial project;
+  4. reverse engineer, decompile or disassemble the Software, except to the
+     extent expressly permitted by applicable law;
+  5. remove or alter any copyright, trademark or proprietary notice in the
+     Software.
+
+Downloading, installing or running a binary release of the Software does not
+grant any right beyond personal, non-commercial use of that unmodified binary
+as published by Licensor, unless a separate written license agreement with
+Licensor provides otherwise.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+LICENSOR BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Third-party components
+
+The Software includes or is adapted from third-party components that remain
+under their own licenses, as listed in THIRD_PARTY_NOTICES.md. In particular,
+crates/vcam-shm and crates/vcam-dshow are adapted from Gimbly (MIT License,
+Copyright (c) 2026 auuruum) and the full MIT license text is preserved in each
+crate as LICENSE-GIMBLY. Those components, and the rights granted by their
+licenses, are not affected by the restrictions above.
+
+For licensing inquiries contact Jansky Design.

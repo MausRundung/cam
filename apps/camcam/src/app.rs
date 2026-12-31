@@ -680,7 +680,7 @@ impl CamCamApp {
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.label(
-                egui::RichText::new("Cam | JD 0.1.0 · MIT")
+                egui::RichText::new("Cam | JD 0.1.0 · Proprietary")
                     .size(10.0)
                     .color(theme::MUTED.gamma_multiply(0.8)),
             );
@@ -1854,7 +1854,7 @@ fn rail_camera(&self, ui: &mut egui::Ui) {
                     .color(theme::MUTED),
                 );
                 ui.add_space(8.0);
-                theme::key_value(ui, "License", "MIT");
+                theme::key_value(ui, "License", "Proprietary");
                 theme::key_value(ui, "Crates", "core · pipeline · capture");
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {

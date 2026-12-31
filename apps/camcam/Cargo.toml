@@ -2,7 +2,7 @@
 name = "camcam"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "CamCam — clean-room EOS live view with real-time denoise and upscaling"
 
 [[bin]]
